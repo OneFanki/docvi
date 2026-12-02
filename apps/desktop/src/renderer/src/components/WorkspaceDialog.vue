@@ -7,13 +7,17 @@ import type { WorkspaceEntry } from '@docvi/shared'
 import { useI18n } from '../lib/i18n'
 
 /**
- * 工作区弹窗（左栏顶部切换器点开）。
+ * 工作区弹窗（左栏顶部切换器 / Ctrl+1 的唯一去向）。
  *
  * 为什么居中弹窗而不是下拉框：
  *  - 下拉框贴着按钮，条目多了会被窗口边缘裁掉，还得自己算翻转；
- *  - 这里不止「选一个」，还有分享目录 / 移除 / 打开新目录几个动作，菜单项挤在
+ *  - 这里不止「选一个」，还有分享 / 移除 / 打开新目录几个动作，菜单项挤在
  *    一个窄条里读起来费劲；弹窗有标题、有分组、有空间写路径；
  *  - 居中是「一次决策」的语义——选完就关，不像下拉框那样容易被误读成常驻侧栏。
+ *
+ * 每个工作区卡片自己带「分享 / 移除」：早先这些动作只作用于当前工作区，
+ * 想删掉一个不用的库得先切过去、再开一次弹窗——把一个管理动作变成了两步，
+ * 而且第一步会顺带换掉整棵目录树。
  *
  * 只做选择与派发，不碰 store：切换 / 添加 / 移除都在 App 里（那里才知道标签要不要跟）。
  */
@@ -28,9 +32,10 @@ const emit = defineEmits<{
   switch: [id: string]
   addFolder: []
   openFile: []
-  /** 分享当前工作区目录 */
-  share: []
-  remove: []
+  /** 分享指定工作区的目录 */
+  share: [id: string]
+  /** 移除指定工作区 */
+  remove: [id: string]
   close: []
 }>()
 
@@ -81,30 +86,56 @@ function pick(id: string): void {
           </button>
         </div>
 
-        <ul class="wsdialog__list">
+        <!--
+          网格排布：工作区名字通常很短（`docvi`、`ba`），一行一个会把弹窗拉成
+          又窄又长的清单，路径也必然被截断。两列让名字和路径各有足够宽度，
+          弹窗本身也能放宽到读起来舒服的尺寸。
+        -->
+        <ul class="wsdialog__grid">
           <li v-for="item in workspaces" :key="item.id">
-            <button
-              class="wsrow"
+            <div
+              class="wscard"
               :class="{ 'is-current': item.id === activeId }"
               :data-current="item.id === activeId"
-              type="button"
-              @click="pick(item.id)"
             >
-              <span class="wsrow__mark" aria-hidden="true">
-                <Check v-if="item.id === activeId" :size="13" :stroke-width="2.2" />
-              </span>
-              <span class="wsrow__body">
-                <span class="wsrow__name">{{ item.name }}</span>
-                <span class="wsrow__root" :title="item.root">{{ item.root }}</span>
-              </span>
-            </button>
+              <button class="wscard__pick" type="button" :title="item.root" @click="pick(item.id)">
+                <span class="wscard__mark" aria-hidden="true">
+                  <Check v-if="item.id === activeId" :size="13" :stroke-width="2.2" />
+                </span>
+                <span class="wscard__body">
+                  <span class="wscard__name">{{ item.name }}</span>
+                  <span class="wscard__root">{{ item.root }}</span>
+                </span>
+              </button>
+
+              <div class="wscard__acts">
+                <button
+                  v-tooltip="t('ws.shareDir')"
+                  class="wscard__act"
+                  type="button"
+                  :aria-label="t('ws.shareDir')"
+                  @click="emit('share', item.id)"
+                >
+                  <Share2 :size="13" :stroke-width="1.8" />
+                </button>
+                <button
+                  v-if="!item.default"
+                  v-tooltip="t('ws.remove')"
+                  class="wscard__act wscard__act--danger"
+                  type="button"
+                  :aria-label="t('ws.remove')"
+                  @click="emit('remove', item.id)"
+                >
+                  <Trash2 :size="13" :stroke-width="1.8" />
+                </button>
+              </div>
+            </div>
           </li>
         </ul>
 
         <!--
-          底栏分两组：左边是「加东西进来」（开目录 / 开文件 / 分享），右边是「移出去」。
-          两组之间推开，坏操作永远落在最右——它不该跟正向动作混成一排。
-          不换行：换行时退出按钮会单独掉到第二行、靠右对齐，看起来像排版错了。
+          底栏只剩「加东西进来」两个动作。分享与移除已经下沉到每张卡片上，
+          这里不再重复——两组动作混在一排还会因为中文标签太长被挤成两行。
         -->
         <div class="wsdialog__actions">
           <button class="wsaction" type="button" @click="emit('addFolder')">
@@ -114,20 +145,6 @@ function pick(id: string): void {
           <button class="wsaction" type="button" @click="emit('openFile')">
             <FileText :size="13" :stroke-width="1.8" aria-hidden="true" />
             {{ t('cmd.openFile') }}
-          </button>
-          <button v-if="activeId" class="wsaction" type="button" @click="emit('share')">
-            <Share2 :size="13" :stroke-width="1.8" aria-hidden="true" />
-            {{ t('ws.shareDir') }}
-          </button>
-          <span class="wsaction__spacer" />
-          <button
-            v-if="activeId && !workspaces.find(item => item.id === activeId)?.default"
-            class="wsaction wsaction--danger"
-            type="button"
-            @click="emit('remove')"
-          >
-            <Trash2 :size="13" :stroke-width="1.8" aria-hidden="true" />
-            {{ t('ws.remove') }}
           </button>
         </div>
       </div>
@@ -146,8 +163,8 @@ function pick(id: string): void {
 }
 
 .wsdialog {
-  width: min(480px, calc(100vw - 64px));
-  max-height: min(560px, calc(100vh - 96px));
+  width: min(720px, calc(100vw - 64px));
+  max-height: min(640px, calc(100vh - 96px));
   display: flex;
   flex-direction: column;
   padding: 16px;
@@ -188,41 +205,72 @@ function pick(id: string): void {
   color: var(--dv-ui-text);
 }
 
-.wsdialog__list {
+.wsdialog__grid {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  margin: 10px 0 0;
+  margin: 12px 0 0;
   padding: 0;
   list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  /* 单列时卡片铺满；两列时高度对齐，不会因为名字长短参差 */
+  align-content: start;
 }
 
-.wsrow {
-  width: 100%;
+/* 只有一个工作区时不必留半列空白 */
+@media (max-width: 560px) {
+  .wsdialog__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.wscard {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  border: 1px solid var(--dv-ui-line-soft);
+  border-radius: var(--dv-ui-radius-sm);
+  background: var(--dv-ui-surface-1);
+  overflow: hidden;
+  transition:
+    background var(--dv-ui-dur-1) var(--dv-ui-ease),
+    border-color var(--dv-ui-dur-1) var(--dv-ui-ease);
+}
+
+/*
+ * hover 底色在整卡上，操作区不能有独立底色，否则露出卡片裸底形成竖条。
+ * 分享 / 删除按钮默认全透明，浮现时叠在同一块 surface-2 上，左右两侧没有色差。
+ */
+.wscard:hover {
+  border-color: var(--dv-ui-line);
+  background: var(--dv-ui-surface-2);
+}
+
+.wscard:focus-within {
+  background: var(--dv-ui-surface-2);
+}
+
+.wscard.is-current {
+  border-color: var(--dv-ui-accent);
+}
+
+/* 整块可点：名字、路径、留白都算命中区，不必瞄准文字 */
+.wscard__pick {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
-  border: 1px solid transparent;
-  border-radius: var(--dv-ui-radius-sm);
+  padding: 9px 10px;
+  border: none;
   background: transparent;
   text-align: left;
   cursor: pointer;
 }
 
-.wsrow:hover {
-  background: var(--dv-ui-surface-3);
-}
-
-.wsrow.is-current {
-  border-color: var(--dv-ui-line-soft);
-  background: var(--dv-ui-surface-1);
-}
-
-.wsrow__mark {
+.wscard__mark {
   flex: none;
   width: 13px;
   display: grid;
@@ -230,15 +278,15 @@ function pick(id: string): void {
   color: var(--dv-ui-accent);
 }
 
-.wsrow__body {
+.wscard__body {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
-.wsrow__name {
+.wscard__name {
   font-size: 12.5px;
   font-weight: 560;
   color: var(--dv-ui-text);
@@ -248,7 +296,7 @@ function pick(id: string): void {
 }
 
 /* 长路径从尾部截断：目录的尾部才是用户真正在找的那一段 */
-.wsrow__root {
+.wscard__root {
   direction: rtl;
   text-align: left;
   overflow: hidden;
@@ -259,49 +307,78 @@ function pick(id: string): void {
   color: var(--dv-ui-text-dim);
 }
 
+/*
+ * 每张卡片自己的操作。默认淡出、悬浮或聚焦时浮现：三个图标常驻会让每张
+ * 卡片看起来像工具栏，而这两个动作在一次会话里用不到几次。
+ * 触摸设备没有 hover，用 :focus-within 兜住键盘与触摸。
+ */
+.wscard__acts {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding-right: 6px;
+  opacity: 0;
+  transition: opacity var(--dv-ui-dur-1) var(--dv-ui-ease);
+}
+
+.wscard:hover .wscard__acts,
+.wscard:focus-within .wscard__acts {
+  opacity: 1;
+}
+
+.wscard__act {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: var(--dv-ui-radius-sm);
+  background: transparent;
+  color: var(--dv-ui-text-dim);
+  cursor: pointer;
+}
+
+.wscard__act:hover {
+  background: var(--dv-ui-surface-3);
+  color: var(--dv-ui-text);
+}
+
+.wscard__act--danger:hover {
+  background: color-mix(in srgb, var(--dv-ui-danger) 14%, transparent);
+  color: var(--dv-ui-danger);
+}
+
 .wsdialog__actions {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--dv-ui-line-soft);
 }
 
-/* 把「危险动作」推到最右：正向操作在左、移除在右，中间留白分开 */
-.wsaction__spacer {
-  flex: 1;
-  min-width: 8px;
-}
-
+/* 中文标签不换行：这四个字「添加文档目录」一旦折行，整排按钮就散了 */
 .wsaction {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid transparent;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--dv-ui-line-soft);
   border-radius: var(--dv-ui-radius-sm);
   background: transparent;
   color: var(--dv-ui-text-2);
   font: inherit;
   font-size: 12px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
 .wsaction:hover {
   background: var(--dv-ui-surface-3);
+  border-color: var(--dv-ui-line);
   color: var(--dv-ui-text);
-}
-
-/* 危险动作在 spacer 右侧，不需要再自己推 margin */
-.wsaction--danger {
-  color: var(--dv-ui-text-muted);
-}
-
-.wsaction--danger:hover {
-  background: color-mix(in srgb, var(--dv-ui-danger) 14%, transparent);
-  color: var(--dv-ui-danger);
 }
 </style>

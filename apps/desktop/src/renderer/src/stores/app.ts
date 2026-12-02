@@ -313,11 +313,17 @@ export const useAppStore = defineStore('app', () => {
     if (list) recent.value = list
   }
 
-  /** 把一个已知路径加进工作区列表并激活（两个添加入口共用） */
+  /**
+   * 把一个已知路径加进工作区列表并激活（两个添加入口共用）。
+   *
+   * 必须走 `openWorkspace` 而不是直接 `loadTree`：后者没有「归属被抢就重扫」
+   * 的保护。实测过的场景是启动期——窗口一出现用户就点「打开文件夹」，
+   * 而 `onMounted` 的落地页逻辑还在跑，它并发发起的 `loadTree` 世代号更大，
+   * 把本次结果挤掉，`treeWorkspaceId` 停在旧工作区，左栏**永久显示骨架**。
+   */
   async function adoptWorkspace(entry: WorkspaceEntry): Promise<WorkspaceEntry> {
     workspaces.value = [entry, ...workspaces.value.filter(w => w.id !== entry.id)]
-    activeWorkspaceId.value = entry.id
-    await loadTree(entry.id)
+    await openWorkspace(entry.id)
     return entry
   }
 
@@ -360,9 +366,11 @@ export const useAppStore = defineStore('app', () => {
     delete treeExpanded.value[id]
     treeExpandedSeeded.value.delete(id)
     if (activeWorkspaceId.value === id) {
-      activeWorkspaceId.value = workspaces.value[0]?.id ?? null
+      const next = workspaces.value[0]?.id ?? null
+      activeWorkspaceId.value = next
       tree.value = []
-      if (activeWorkspaceId.value) await loadTree(activeWorkspaceId.value)
+      // 同样走 openWorkspace：直接 loadTree 没有归属保护，可能与在途刷新撞车
+      if (next) await openWorkspace(next)
     }
     return true
   }
@@ -374,13 +382,18 @@ export const useAppStore = defineStore('app', () => {
   })
 
   /**
-   * 直接设定当前工作区的展开集合（DocTree 每次变化都调）。
+   * 直接设定当前树的展开集合（DocTree 每次变化都调）。
+   *
+   * 归档键用 `treeWorkspaceId` 而不是 `activeWorkspaceId`：树是单槽位数据，
+   * 换库窗口里 `activeWorkspaceId` 已经指向新库、`tree` 还是旧库，此时用户在
+   * 旧树上点折叠，按 activeWorkspaceId 归档会把旧库的相对路径写进新库的展开
+   * 集合（跨库污染：新库打开时一批同名目录被错误展开，旧库的折叠也丢了）。
    *
    * 首次调用时顺带播种「顶层目录默认展开」：树刚扫出来时用户还没做过任何操作，
    * 全部收起等于「树是空的」。播种只做一次，之后用户的折叠意图说了算。
    */
   function setTreeExpanded(expanded: string[]): void {
-    const id = activeWorkspaceId.value
+    const id = treeWorkspaceId.value
     if (!id) return
     if (!treeExpandedSeeded.value.has(id)) {
       treeExpandedSeeded.value.add(id)
@@ -392,34 +405,45 @@ export const useAppStore = defineStore('app', () => {
     treeExpanded.value[id] = expanded
   }
 
-  /** 手动折叠前先确保已播种，避免「用户折叠了却被默认展开覆盖」 */
-  function ensureTreeExpandedSeeded(): void {
-    const id = activeWorkspaceId.value
-    if (!id || treeExpandedSeeded.value.has(id)) return
-    treeExpandedSeeded.value.add(id)
-    treeExpanded.value[id] = tree.value.filter(node => node.type === 'dir').map(node => node.path)
+  /**
+   * 手动折叠前先确保已播种，避免「用户折叠了却被默认展开覆盖」。
+   *
+   * `workspaceId` 默认取树的归属，且必须与树的归属一致：播种用的是 `tree.value`
+   * 的顶层目录，拿旧树给新工作区播种会把旧库的目录名写进新库的展开集合
+   * （与 setTreeExpanded 同一个跨库污染问题）。
+   */
+  function ensureTreeExpandedSeeded(workspaceId = treeWorkspaceId.value): void {
+    if (!workspaceId || workspaceId !== treeWorkspaceId.value) return
+    if (treeExpandedSeeded.value.has(workspaceId)) return
+    treeExpandedSeeded.value.add(workspaceId)
+    treeExpanded.value[workspaceId] = tree.value
+      .filter(node => node.type === 'dir')
+      .map(node => node.path)
   }
 
   /**
-   * 把一组目录并进当前展开集合（只加不减）。
+   * 把一组目录并进**当前树**所属工作区的展开集合（只加不减）。
    *
    * 「定位当前文档」「展开所选」「移动后展开目标目录」都走这条：折叠会打乱用户
    * 的浏览现场，这些入口只负责把要看的行露出来。
+   *
+   * 归档键同样用 `treeWorkspaceId`：换库窗口里这些路径描述的是眼前这棵旧树，
+   * 写进新库的集合就是跨库污染。
    */
   function expandTreePaths(paths: string[]): void {
     if (!paths.length) return
-    ensureTreeExpandedSeeded()
-    const id = activeWorkspaceId.value
+    const id = treeWorkspaceId.value
     if (!id) return
+    ensureTreeExpandedSeeded()
     const current = treeExpanded.value[id] ?? []
     const merged = new Set([...current, ...paths])
     if (merged.size !== current.length) treeExpanded.value[id] = [...merged]
   }
 
-  /** 全部收起：顶层行保留在树里，其余折叠 */
+  /** 全部收起：顶层行保留在树里，其余折叠（折叠的是眼前这棵树，不是 activeWorkspaceId 的） */
   function collapseTree(): void {
     ensureTreeExpandedSeeded()
-    const id = activeWorkspaceId.value
+    const id = treeWorkspaceId.value
     if (id) treeExpanded.value[id] = []
   }
 
@@ -427,6 +451,26 @@ export const useAppStore = defineStore('app', () => {
     activeWorkspaceId.value = id
     await window.docvi.workspaceTouch(id)
     await loadTree(id)
+    /*
+     * 树的归属被并发刷新抢走时重扫。
+     *
+     * 目录监视的 quiet 刷新会 `++treeSeq`：本次扫描还在途时若来了这类后台刷新，
+     * 它的世代号更大，本次结果回来时被当作过时丢弃，`treeWorkspaceId` 就停在
+     * 旧工作区——界面会**永久**显示骨架（`treeReady` 永远为假，没有任何东西
+     * 会再触发一次扫描）。
+     *
+     * 重扫用循环而不是 `if` 重试一次：启动期同时有「恢复落地页」的扫描在跑，
+     * 单次重试仍可能被它挤掉（实测约五分之一概率）。循环到归属拿回来或用户
+     * 已经切走别的库为止，上限 3 次——真到了 3 次说明调度出了别的问题，
+     * 无限重试只会把故障表现变成 CPU 空转。
+     */
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (activeWorkspaceId.value !== id || treeWorkspaceId.value === id) break
+      await loadTree(id)
+    }
+    // 树扫完即播种「顶层目录默认展开」：调用方（ensureTabReady）现在与正文并行，
+    // 拿到结果时树可能还没落地，播种只能跟在扫描后面做。
+    ensureTreeExpandedSeeded(id)
   }
 
   /**
@@ -436,6 +480,16 @@ export const useAppStore = defineStore('app', () => {
    * 会把新工作区的树覆盖成旧工作区的。树是单槽位数据，只能让最新一次落地。
    */
   let treeSeq = 0
+
+  /**
+   * 非 quiet 扫描的在途计数（决定 loading 何时落下）。
+   *
+   * 不能用「seq 是否仍是最新」判断收尾：一次非 quiet 扫描被 quiet 刷新抢先时，
+   * 它在 finally 里发现 seq 已过时就跳过收尾，而 quiet 那次本来就不碰 loading——
+   * loading 就永远悬在 true（界面一直显示加载态）。计数器只回答「还有几次前台
+   * 扫描没回来」，与世代号无关。
+   */
+  let treeLoadingCount = 0
 
   /**
    * 重扫目录树。
@@ -450,8 +504,11 @@ export const useAppStore = defineStore('app', () => {
   async function loadTree(workspaceId: string, options: { quiet?: boolean } = {}): Promise<void> {
     const seq = ++treeSeq
     const quiet = options.quiet === true
-    if (!quiet) loading.value = true
-    if (!quiet) error.value = null
+    if (!quiet) {
+      treeLoadingCount += 1
+      loading.value = true
+      error.value = null
+    }
     try {
       const result = await window.docvi.treeList(workspaceId)
       // 期间又发起了新的扫描：这次结果已经过时，丢弃（含错误）
@@ -463,7 +520,11 @@ export const useAppStore = defineStore('app', () => {
       if (!sameShape) tree.value = nodes
       treeWorkspaceId.value = workspaceId
     } finally {
-      if (seq === treeSeq && !quiet) loading.value = false
+      // 收尾只看在途计数，不看 seq：被抢先的那次也必须把自己的 loading 份额还掉
+      if (!quiet) {
+        treeLoadingCount -= 1
+        loading.value = treeLoadingCount > 0
+      }
     }
   }
 

@@ -1,12 +1,6 @@
-import {
-  closeSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readSync,
-  realpathSync,
-  statSync,
-} from 'node:fs'
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { open, readdir, readFile, stat } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 
 import type { DocPayload, SearchCorpus, SearchDoc, TreeNode, TreeSortMode } from '@docvi/shared'
@@ -90,7 +84,6 @@ interface RawNode {
   relPath: string
 }
 
-/** 读首个 H1 与 frontmatter order（只读文件头，大文件不做全文解析） */
 /**
  * 目录树只需要 Markdown 开头的元信息：frontmatter 的 `order` 决定同层排序。
  *
@@ -100,63 +93,86 @@ interface RawNode {
  */
 const META_HEAD_BYTES = 4096
 
-/** 文件/目录的修改时间（毫秒）；读不到给 0，mtime 排序时落到最后 */
-function mtimeOf(absPath: string): number {
+/**
+ * 扫描全程走异步 IO。
+ *
+ * 目录扫描原先用的是 `readdirSync` / `statSync` / `openSync`：整段同步跑在主进程
+ * 上，event loop 一次都不让出。一个把构建产物或子仓放在内容根里的库，切一次
+ * 工作区就能让整个窗口冻住一两秒（实测一个三千目录的库要 2099ms，其中只有
+ * 30 个目录该进树）。改成 async 后同样的工作量只是「树晚一点铺满」，
+ * 窗口照常响应。
+ */
+async function mtimeOf(absPath: string): Promise<number> {
   try {
-    return statSync(absPath).mtimeMs
+    return (await stat(absPath)).mtimeMs
   } catch {
     return 0
   }
 }
 
-function readDocMeta(absPath: string): { title: string | null; order: number | null } {
-  let fd: number | null = null
+/**
+ * 只取 frontmatter 的 `order`。
+ *
+ * 标题不进树（`TreeNode` 没有 title 字段，文档标题由 `readDoc` 现读），
+ * 早先顺手解析 H1 是纯粹的白读。
+ */
+async function readDocOrder(absPath: string): Promise<number | null> {
+  let handle: FileHandle | null = null
   try {
-    fd = openSync(absPath, 'r')
+    handle = await open(absPath, 'r')
     const buffer = Buffer.allocUnsafe(META_HEAD_BYTES)
-    const read = readSync(fd, buffer, 0, META_HEAD_BYTES, 0)
-    const text = buffer.subarray(0, read).toString('utf8')
-    const title = /^#\s+(.+)$/m.exec(text)?.[1]?.trim() ?? null
-    let order: number | null = null
+    const { bytesRead } = await handle.read(buffer, 0, META_HEAD_BYTES, 0)
+    const text = buffer.subarray(0, bytesRead).toString('utf8')
     const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)
     const orderMatch = fm ? /^order:\s*(-?\d+(?:\.\d+)?)\s*$/m.exec(fm[1] ?? '') : null
-    if (orderMatch?.[1] !== undefined) order = Number(orderMatch[1])
-    return { title, order }
+    return orderMatch?.[1] !== undefined ? Number(orderMatch[1]) : null
   } catch {
-    return { title: null, order: null }
+    return null
   } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd)
-      } catch {
-        // 关闭失败不影响已读到的内容
-      }
-    }
+    await handle?.close().catch(() => {
+      // 关闭失败不影响已读到的内容
+    })
   }
 }
 
-function scanDir(absDir: string, relDir: string, depth: number, sort: TreeSortMode): RawNode[] {
+/**
+ * 递归扫描目录。
+ *
+ * `exclude` 来自 `docs.config.yaml` 的 `exclude`（已归一成相对路径），命中就
+ * 整枝跳过——它可能是构建产物目录（`repo/` 下的 Rust `target/`）或子仓，
+ * 里面成千上万个目录一个都不该进树。
+ */
+async function scanDir(
+  absDir: string,
+  relDir: string,
+  depth: number,
+  sort: TreeSortMode,
+  exclude: ReadonlySet<string>,
+): Promise<RawNode[]> {
   if (depth > MAX_DEPTH) return []
 
   let entries
   try {
-    entries = readdirSync(absDir, { withFileTypes: true })
+    entries = await readdir(absDir, { withFileTypes: true })
   } catch {
     return []
   }
 
   const dirs: RawNode[] = []
   const docs: RawNode[] = []
+  // manual 排序只看 order，mtime 排序只看 mtime：各取所需，别为不用的字段付钱
+  const needMtime = sort === 'mtime'
 
   for (const entry of entries) {
     const name = entry.name
     const rel = relDir ? `${relDir}/${name}` : name
+    if (exclude.has(rel)) continue
     if (entry.isDirectory()) {
       if (isDirExcluded(name)) continue
       // 空目录也要进树：用户刚建好的文件夹落盘成功却被这里剔除，界面毫无
       // 变化，看起来像「创建失败」——这是 2026-10-28 修掉的误报源头。
       const dirAbs = join(absDir, name)
-      const children = scanDir(dirAbs, rel, depth + 1, sort)
+      const children = await scanDir(dirAbs, rel, depth + 1, sort, exclude)
       // 落地页取本目录直接的 index.md/索引.md/README.md（子目录里的不算）
       const landingName = INDEX_BASENAMES.find(base =>
         children.some(c => c.type === 'doc' && `${c.name}.md` === base),
@@ -165,19 +181,18 @@ function scanDir(absDir: string, relDir: string, depth: number, sort: TreeSortMo
         name,
         type: 'dir',
         order: null,
-        mtime: mtimeOf(dirAbs),
+        mtime: needMtime ? await mtimeOf(dirAbs) : 0,
         ...(landingName ? { landing: rel ? `${rel}/${landingName}` : landingName } : {}),
         children,
         relPath: rel,
       })
     } else if (entry.isFile() && name.toLowerCase().endsWith('.md')) {
       const absFile = join(absDir, name)
-      const meta = readDocMeta(absFile)
       docs.push({
         name: name.replace(/\.md$/i, ''),
         type: 'doc',
-        order: meta.order,
-        mtime: mtimeOf(absFile),
+        order: needMtime ? null : await readDocOrder(absFile),
+        mtime: needMtime ? await mtimeOf(absFile) : 0,
         children: [],
         relPath: rel,
       })
@@ -238,9 +253,10 @@ function toTreeNodes(raw: RawNode[]): TreeNode[] {
   })
 }
 
-export function scanTree(root: string, sort: TreeSortMode = 'manual'): TreeNode[] {
+export async function scanTree(root: string, sort: TreeSortMode = 'manual'): Promise<TreeNode[]> {
   const config = readConfig(root)
-  const scanned = toTreeNodes(scanDir(root, '', 0, sort))
+  const exclude = new Set(config?.exclude ?? [])
+  const scanned = toTreeNodes(await scanDir(root, '', 0, sort, exclude))
 
   // 无 sidebar 声明：整棵树直接作为根列表（自动扫描模式）
   if (!config?.sidebar?.length) return scanned
@@ -411,28 +427,32 @@ const SEARCH_DOC_LIMIT = 512 * 1024
  */
 export const MAX_FULLTEXT_DOCS = 800
 
-export function collectSearchCorpus(root: string): SearchCorpus {
+export async function collectSearchCorpus(root: string): Promise<SearchCorpus> {
+  // 与目录树同一份 exclude：树里看不到的东西不该能被搜到，
+  // 而且这里的开销更直接——每篇都要整篇读进内存。
+  const exclude = new Set(readConfig(root)?.exclude ?? [])
   const paths: string[] = []
-  const walk = (absDir: string, relDir: string, depth: number): void => {
+  const walk = async (absDir: string, relDir: string, depth: number): Promise<void> => {
     if (depth > MAX_DEPTH) return
     let entries
     try {
-      entries = readdirSync(absDir, { withFileTypes: true })
+      entries = await readdir(absDir, { withFileTypes: true })
     } catch {
       return
     }
     for (const entry of entries) {
       const name = entry.name
       const rel = relDir ? `${relDir}/${name}` : name
+      if (exclude.has(rel)) continue
       if (entry.isDirectory()) {
         if (isDirExcluded(name)) continue
-        walk(join(absDir, name), rel, depth + 1)
+        await walk(join(absDir, name), rel, depth + 1)
       } else if (entry.isFile() && name.toLowerCase().endsWith('.md')) {
         paths.push(rel)
       }
     }
   }
-  walk(root, '', 0)
+  await walk(root, '', 0)
 
   // 大仓只回路径：读 18MB 正文再丢给索引建 10 秒，纯粹是为搜不到的正文付钱
   if (paths.length > MAX_FULLTEXT_DOCS) {
@@ -442,7 +462,7 @@ export function collectSearchCorpus(root: string): SearchCorpus {
   const docs: SearchDoc[] = []
   for (const path of paths) {
     try {
-      const text = readFileSync(join(root, path), 'utf8')
+      const text = await readFile(join(root, path), 'utf8')
       docs.push({ path, text: text.slice(0, SEARCH_DOC_LIMIT) })
     } catch {
       // 单篇读失败不影响整库索引

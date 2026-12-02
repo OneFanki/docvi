@@ -1,30 +1,30 @@
 # docvi · Markdown 阅读器与编辑器
 
-**把任意 Markdown 目录变成可浏览、可搜索的文档应用。**
+**把一个 Markdown 文件夹变成能读能搜的文档应用。**
 
-一个桌面应用：左侧目录树、右侧正文。打开本地文件夹就能读，改一个字刷新就见效。
+一个桌面应用。左栏是你选的那个文件夹，右栏是正文，点开就能读，改完保存就生效。
 
-[功能设计](docs/architecture/README.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
+[功能设计](docs/architecture/README.md) · [介绍页](https://onefanki.github.io/docvi/) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![CI](https://github.com/OneFanki/docvi/actions/workflows/verify.yml/badge.svg)](https://github.com/OneFanki/docvi/actions/workflows/verify.yml)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
 [![Vue](https://img.shields.io/badge/Vue-3.5-42B883?logo=vue.js&logoColor=white)](https://vuejs.org/)
 
-![docvi 主界面：左侧目录树，右侧正文](docs/screenshots/hero.png)
+![docvi 主界面：左栏目录树，右侧正文](docs/screenshots/hero.png)
 
 ## 为什么
 
 我用过不少 Markdown 编辑器，最后还是在用自己写的这个。原因很具体：
 
-- **打开就能读**：把一个文件夹拖进来，它就是一个文档站，不需要生成站点、不需要等构建；
+- **打开就能读**：把一个文件夹拖进来，它就是一个文档库，不起服务、不生成站点、不等构建；
+- **写的时候看不见语法**：`**加粗**` 直接显示成加粗，`## 标题` 就是一个标题；
 - **标签像 VSCode**：单击是预览（斜体，再点别的就替换），双击才固定。同时看十篇也不会攒出十个标签；
-- **零编译**：Markdown 原文直出，浏览器端渲染。改完刷新即见，没有「等构建」这一步；
-- **只写通用格式**：标准 GFM、mermaid、`::: tip` 容器、原生 HTML。换成 Obsidian、Typora 或 GitHub 打开，内容照样成立。
+- **只写通用格式**：标准 GFM、mermaid、`::: tip` 容器、TeX 公式、原生 HTML。换成 Obsidian、Typora 或 GitHub 打开，内容照样成立。
 
 ## 核心：读与写
 
-左侧目录树、右侧正文。编辑时**看不到 Markdown 语法** —— `**加粗**` 直接显示成加粗，
+左栏一个工作区的目录，右栏正文。编辑时**看不到 Markdown 语法**——`**加粗**` 直接显示成加粗，
 `## 标题` 就是一个标题。
 
 ![实时预览：Markdown 标记被隐藏](docs/screenshots/editor-live.png)
@@ -51,9 +51,9 @@
 图表是**标准 Markdown 的一部分**，不是这个应用私有的语法：
 
 - **流程图 / 状态机 / 时序图**：` ```mermaid ` 代码块，GitHub 与 Obsidian 都能渲染；
-- **表格**：标准 GFM 表格，列多了会自动吸顶表头、冻结首列；
+- **表格**：标准 GFM 表格，列多了会冻结首列，横向滚动时不至于忘了看的是哪一行；
 - **折叠**：原生 `<details>` / `<summary>`；
-- **数学公式**：`$E = mc^2$` 行内、行首 `$$` 成块，TeX 语法（KaTeX 排版）；
+- **数学公式**：`$E = mc^2$` 行内、行首 `$$` 成块，TeX 语法（KaTeX 解析，输出 MathML）；
 - **交互式图解**：`<iframe sandbox="allow-scripts" src="./demo.html">` 内嵌你自己写的 HTML。
 
 也就是说，**文档离开 docvi 也是完整的**。这是 1.0 的取舍：不做只有本应用能读的富组件。
@@ -62,13 +62,23 @@
 
 ![状态机：mermaid stateDiagram-v2](docs/screenshots/state-flow.png)
 
-表格是原生的 GFM 表格，列多了会自动吸顶表头、冻结首列：
+表格是原生的 GFM 表格，列多了会冻结首列，横向滚动时不会迷路：
 
 ![接口清单：参数与不变量都用标准表格表达](docs/screenshots/endpoints.png)
 
-“决定 / 理由 / 证据”这类判断也只需要标题加表格，不需要自定义卡片：
+「结论 / 理由 / 证据」这类判断也只需要标题加表格，不需要自定义卡片：
 
 ![评审记录：决策与风险](docs/screenshots/review-cards.png)
+
+## 浏览与搜索
+
+左栏固定显示一个工作区，点顶部的名字可以切换。切换只换树，标签一个都不动——
+两个库的文件可以同时开着，切回来各自还在原处。
+
+- **标签**：单击预览（斜体，再点别的就替换），双击固定。同一篇已经开着就只跳过去，不重复开；
+- **搜索**：`Ctrl+K` 打开面板，默认只搜当前工作区，输入框右边的按钮可切到全部工作区。
+  只搜当前库时，其它库连索引都不建；
+- **每篇记住读到哪**：切走再回来还在原处。改了字体或正文宽度导致重新排版时靠源行定位，不会甩回开头。
 
 阅读态是干净的两栏，右侧是可选的本页目录——不带任何编辑控件：
 
@@ -76,7 +86,7 @@
 
 多标签各自记住每篇读到哪儿，切回来还是原处：
 
-![多标签：五篇文档并列](docs/screenshots/tabs.png)
+![多标签：多篇文档并列](docs/screenshots/tabs.png)
 
 浅色主题是同一套配色体系的另一侧，不是简单反色：
 
@@ -90,7 +100,7 @@
 http://127.0.0.1:<port>/mcp
 ```
 
-六个工具：`list_plugins`、`get_plugin_docs`、`search_docs`、`read_doc`、`list_workspaces`、`write_doc`。
+六个工具：`list_workspaces`、`search_docs`、`read_doc`、`write_doc`、`list_plugins`、`get_plugin_docs`。
 工作区增减会自动同步到服务。
 
 `write_doc` 默认只新建、不覆盖已有文档；改已有文档要先 `read_doc` 拿到 mtime，
@@ -103,11 +113,13 @@ http://127.0.0.1:<port>/mcp
 ## 临时分享
 
 想把一篇文档发给同事看，不用提交、不用部署：在文档页点「分享」，或在左栏工作区
-切换器的菜单里分享整个目录，拿到一条 `/s/<id>/` 链接。
+弹窗里分享整个目录，拿到一条 `/s/<id>/` 链接。
 
 分享是**路径代理**，不是复制：链接每次读的都是磁盘上的当前文件，删掉或改了立刻生效；
 停用分享或关掉服务，链接立刻失效。链接 id 是 64 bit 随机值，**链接即权限** ——
 分享功能没有账号体系，也不打算有。
+
+分享页是服务端生成的独立 HTML，带自己的 CSP：正文里写下的脚本在读者的浏览器里不会执行。
 
 默认只允许自己访问；打开「允许局域网访问」后，同网段的同事才能打开。
 
@@ -138,6 +150,9 @@ http://127.0.0.1:<port>/mcp
 
 从 [Releases](https://github.com/OneFanki/docvi/releases) 下载安装包。
 
+> 当前是 **1.0 的测试预览版**（版本号带 `-pre`）：功能基本齐了，但不保证稳定，
+> 遇到问题欢迎提 issue。想等正式版就装最新的不带 `-pre` 的版本。
+
 发布产物**没有代码签名**（个人开源项目不购买证书），首次运行系统会提示来源不可信，
 属于预期行为：Windows 点「更多信息」→「仍要运行」。
 
@@ -166,6 +181,9 @@ pnpm test             # 单元测试
 pnpm docvi:build      # 构建产物 → apps/desktop/out
 pnpm docvi:dist       # 出安装包 → apps/desktop/release
 pnpm verify:app       # 拉起真实 Electron 跑一遍核心交互（需先 build）
+pnpm verify:share     # 用裸浏览器打开分享链接，验 CSP / 表格 / mermaid / 无宿主桥泄漏
+pnpm verify:math      # 公式排版：在真实窗口里量 MathML 的尺寸
+pnpm verify:ui        # 布局几何：大纲位置、树工具对齐、弹窗底栏
 pnpm verify:iframe    # iframe 内嵌的端到端验证
 pnpm screenshots      # 重新生成 README 截图（需先 docvi:build）
 ```
@@ -207,7 +225,13 @@ nav:
     link: /
 ```
 
-正文里能用的表达只有通用格式：GFM（含表格、任务列表）、mermaid、`::: tip / note / info / warning / danger` 容器、原生 HTML。写法细则见 `docs/engineering/内容写法.md`。
+正文里能用的表达只有通用格式：GFM（含表格、任务列表）、mermaid、`::: tip / note / info / warning / danger` 容器、TeX 公式、原生 HTML。写法细则见 `docs/engineering/内容写法.md`。
+
+`docs.config.yaml` 是可选的。不给的话整棵树按目录结构自动铺开，落地页按 `index.md` → `索引.md` → `README.md` 的顺序找。
+
+`exclude` 里的路径整枝不进树，也搜不到。内容根里如果放着子仓、构建产物或草稿目录，
+把它们写进来：扫描器不会往里钻。一个 `repo/` 下藏着 Rust `target/` 的库，
+不写这一项要扫三千个目录，写了只扫几十个。
 
 ## 架构
 

@@ -161,10 +161,14 @@ function plainBlock(code: string): string {
   return `<pre class="shiki"><code>${code.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</code></pre>`
 }
 
+/** 每处理这么多块让出一次事件循环：让浏览器有机会绘制，长任务被切成小段 */
+const YIELD_EVERY = 4
+
 /** 替换容器内全部代码块占位；已处理的打标记，重复调用幂等 */
 export async function highlightPass(root: HTMLElement): Promise<void> {
   const placeholders = root.querySelectorAll<HTMLElement>('div[class*="language-"] pre > code')
-  for (const codeEl of Array.from(placeholders)) {
+  const blocks = Array.from(placeholders)
+  for (const [index, codeEl] of blocks.entries()) {
     const wrapper = codeEl.closest<HTMLElement>('div[class*="language-"]')
     if (!wrapper || wrapper.dataset.highlighted) continue
     /*
@@ -187,6 +191,19 @@ export async function highlightPass(root: HTMLElement): Promise<void> {
       }
     } catch (error) {
       console.warn('[renderer] 高亮失败（保留原文）:', lang, error)
+    }
+
+    /*
+     * 让出事件循环。
+     *
+     * `await highlightCode()` 在语言已加载后是同步完成的（它只有内部
+     * getHighlighter 的首次 await），微任务队列不清空就一直占用同一个 task。
+     * 20 个 200 行的块会合成单个 ~1.9 秒长任务，滚动和点击全部冻住。
+     * 每 4 块让一帧：不逐块让是因为 setTimeout(0) 有约 4ms 的下限，
+     * 20 块逐块让会凭空多出 80ms。
+     */
+    if ((index + 1) % YIELD_EVERY === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0))
     }
   }
 }

@@ -18,6 +18,7 @@ import type {
 import { compareVersions, trustedHttpsUrl } from './version.ts'
 import {
   buildWindowsInstallScript,
+  MAX_UPDATE_RELEASES,
   pickAsset,
   safeUpdateFileName,
   selectUpdateRange,
@@ -284,7 +285,12 @@ export async function checkForUpdate(): Promise<UpdateCheckResult> {
     const latestRelease = releases.find(item => item.version === latest)
     const assets = latestRelease?.assets ?? []
     const asset = pickAsset(assets, process.platform, process.arch)
-    const range = selectUpdateRange(current, releases, compareVersions)
+    /*
+     * 清单点名的版本要作为目标传进区间计算：`1.0.0-pre.1` 这类预发布在 GitHub
+     * 上会被标成 Pre-release，而区间默认跳过预发布。清单既然说「推这一版」，
+     * 它就必须出现在「你会得到什么」里——否则弹窗说有更新、却列不出版本。
+     */
+    const range = selectUpdateRange(current, releases, compareVersions, MAX_UPDATE_RELEASES, latest)
     /*
      * 清单说新版本、但抓不到本平台资产时，必须把原因说出来。
      *

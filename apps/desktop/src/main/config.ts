@@ -21,9 +21,27 @@ export interface ContentConfig {
   title?: string
   description?: string
   sidebar?: SidebarEntry[]
+  /**
+   * 不进树的路径，相对内容根：目录写 `repo/`，单个文件写 `AGENTS.md`。
+   *
+   * **扫描器必须遵守**。它是「内容根里藏着构建产物或子仓」时唯一的逃生阀：
+   * 一个把子仓放在内容根里的库，忽略 exclude 时要扫三千个目录、近一秒；
+   * 遵守后只剩几十个目录、十几毫秒。而扫描要遍历整棵磁盘树，
+   * 期间每一次切换工作区都会让整个窗口冻住。
+   */
+  exclude?: string[]
 }
 
 export const CONFIG_FILENAME = 'docs.config.yaml'
+
+/** 把配置里的路径写法归一成扫描器认的相对路径：去 `./` 前缀与尾部斜杠 */
+export function normalizeExcludePath(raw: string): string {
+  return raw
+    .trim()
+    .replaceAll('\\', '/')
+    .replace(/^\.\/+/, '')
+    .replace(/\/+$/, '')
+}
 
 export function readConfig(root: string): ContentConfig | null {
   try {
@@ -47,10 +65,18 @@ export function readConfig(root: string): ContentConfig | null {
         })
       : undefined
 
+    const exclude = Array.isArray(raw.exclude)
+      ? raw.exclude
+          .filter((item): item is string => typeof item === 'string')
+          .map(normalizeExcludePath)
+          .filter(item => item.length > 0)
+      : undefined
+
     return {
       ...(typeof raw.title === 'string' ? { title: raw.title } : {}),
       ...(typeof raw.description === 'string' ? { description: raw.description } : {}),
       ...(sidebar?.length ? { sidebar } : {}),
+      ...(exclude?.length ? { exclude } : {}),
     }
   } catch {
     return null

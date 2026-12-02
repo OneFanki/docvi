@@ -504,16 +504,10 @@ function onMenuSelect(id: string): void {
 
 <template>
   <!--
-    工具条（定位 / 展开所选 / 全部收起 / 排序）靠右，与 VSCode 的树头部一致。
-    工作区名不在这里：它已经显示在左栏顶部的切换器上，树里再放一遍是重复的，
-    而且会把工具条挤到左边（空出来的位置没有任何内容填补）。
+    树本身不再带头部工具条：排序 / 定位 / 展开 / 收起与「工作区名」同在左栏
+    顶部那一行（见 App.vue 的 .sidebar__ws）。放进树里会让顶部多出一条只有
+    右侧有内容的空行。
   -->
-  <div v-if="$slots.tools" class="tree__header">
-    <div class="tree__tools">
-      <slot name="tools" />
-    </div>
-  </div>
-
   <div
     ref="treeEl"
     class="tree"
@@ -568,30 +562,13 @@ function onMenuSelect(id: string): void {
 </template>
 
 <style scoped>
-.tree__header {
-  display: flex;
-  align-items: center;
-  /* 工具靠右：它们是「对整棵树的操作」，右对齐与标签条、正文的右边界对齐 */
-  justify-content: flex-end;
-  padding: 6px 8px 2px;
-  min-width: 0;
-}
-
-.tree__tools {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-}
-
 .tree {
   /*
    * 撑满侧栏剩余高度：空白区是本组件的右键落点（新建入口），
    * 内容少时若只占几行，可右键的区域就只剩那几行，等于没实现。
    */
   min-height: 100%;
-  /* 上边距留给工具条：工具条与第一行之间不额外加空隙，视觉上是一组 */
-  padding: 0 6px 12px;
+  padding: 2px 6px 12px;
   user-select: none;
 }
 

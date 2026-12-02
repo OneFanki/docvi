@@ -63,6 +63,11 @@ export function installApplicationMenu(options: ApplicationMenuOptions): void {
       label: '文件',
       submenu: [
         {
+          label: '添加文档目录…',
+          accelerator: 'Command+Shift+O',
+          click: () => send('openFolder'),
+        },
+        {
           label: '打开文件…',
           accelerator: 'Command+O',
           click: () => send('openFile'),

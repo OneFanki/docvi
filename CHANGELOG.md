@@ -22,51 +22,63 @@
 `latest.json` 的 `notes` 是应用「关于」面板显示的那一行，取该版本摘要里最靠前的一条
 （太长会被截断显示）。改版本号时一起更新。
 
-## [1.0.0] - 2026-11-24
-
-### 中文
-
-- **专注做通用 Markdown 编辑器**：定制组件系统退役，文档改用标准写法——mermaid 画流程与状态机、Markdown 表格列字段、原生 `<details>` 做折叠、`<iframe sandbox>` 嵌交互图解。这些换成 Obsidian、Typora 或 GitHub 打开都看得见，不再只有 docvi 能读
-- **切标签不再闪一下**：以前切换标签会把整个阅读视图销毁重建，滚动位置要等代码高亮和图表都跑完才恢复，中间会短暂回到顶部再跳回原处。现在阅读视图跨标签复用，切换后位置立刻就在原处
-- **标签改成「预览 / 固定」**：单击文档只在斜体预览标签里打开，再点别的就替换它；双击（或开始编辑）才固定成正式标签。连看十篇文档不会再攒出十个标签
-- **左栏变成常驻的单工作区导航**：删掉文档库首屏，左栏顶部一个切换器决定显示哪个工作区，下面就是它的目录树。切换工作区**不会重置标签**——多个工作区的标签可以同时开着，切回来还是原处。开设置页时左栏照样在，和 VSCode 一样
-- **容器版与 git 功能移除**：本地服务（MCP 与局域网临时分享）完全保留；克隆仓库、切分支、拉取这些 git 操作已去掉，工作区管理不受影响
-- **旧文档不用改，但会被提醒**：含旧组件写法的文档照常打开（`<at-*>` 标签渲染为空白，数据仍在 frontmatter），导出 Markdown 时会提示有几处应当迁移
-
-### English
-
-- **Focused as a plain Markdown editor**: the custom component system is retired and documents use standard syntax — mermaid for flows and state machines, Markdown tables for fields, native `<details>` for collapsing, `<iframe sandbox>` for interactive diagrams. All of it is readable in Obsidian, Typora or on GitHub, not only in docvi
-- **Switching tabs no longer flashes**: tab switches used to tear down and rebuild the whole reading view, so the scroll position could only be restored after syntax highlighting and diagrams finished — leaving a brief jump back to the top. The reading view is now reused across tabs and lands in place immediately
-- **Tabs are now preview/pinned**: a single click opens a document in an italic preview tab, and the next click replaces it; double-clicking (or starting to edit) pins it for real. Ten documents in a row no longer leave ten tabs behind
-- **The sidebar is a permanent single-workspace navigator**: the library start screen is gone. A switcher at the top of the sidebar decides which workspace is shown, with its tree right below. Switching workspaces **never resets tabs** — tabs from several workspaces can stay open side by side and come back exactly as they were. The sidebar stays visible on the settings page too, just like VSCode
-- **Container build and git features removed**: the local service (MCP and LAN temporary sharing) is fully intact; cloning, branch switching and pulling are gone, while workspace management is unaffected
-- **Old documents still open, with a heads-up**: files using the retired component syntax load fine (the `<at-*>` tags render blank; their data stays in frontmatter), and exporting Markdown reports how many spots are worth migrating
+**`latest.json` 是发布通道，三处版本号必须一致**（根 `package.json` / 桌面包 / 它）。
+客户端只认清单里的 `version`，GitHub 上的 Pre-release 标记只影响 GitHub 自己的展示
+（不进 `releases/latest`、不默认列出）。所以推测试版时清单照样指向它，用户从
+版本号（`1.0.0-pre.1`）看出这是预览版——而不是靠「不推」。预发布期
+`downloadUrl` 要写 `releases/tag/v<版本号>`，`releases/latest` 会跳过预发布。
 
 ## [未发布]
 
 ### 中文
 
+### English
+
+## [1.0.0-pre.1] - 2026-12-02
+
+### 中文
+
+- **专注做通用 Markdown 编辑器**：定制组件系统退役，文档改用标准写法——mermaid 画流程与状态机、Markdown 表格列字段、原生 `<details>` 做折叠、`<iframe sandbox>` 嵌交互图解。这些换成 Obsidian、Typora 或 GitHub 打开都看得见，不再只有 docvi 能读
+- **左栏变成常驻的单工作区导航**：删掉文档库首屏，左栏从标题栏底下一直到底，顶部一个切换器决定显示哪个工作区，点开是居中的工作区弹窗（打开文件夹 / 打开文件 / 分享 / 移除都在里面）。切换工作区**不会重置标签**，开设置页时左栏照样在
+- **标签改成「预览 / 固定」，切换不再闪一下**：单击文档只在斜体预览标签里打开，双击（或开始编辑）才固定成正式标签，连看十篇不会再攒出十个标签。切换时阅读视图跨标签复用、不再销毁重建，位置立刻就在原处
 - **支持数学公式**：`$E = mc^2$` 行内、行首 `$$` 成块，TeX 语法。用 KaTeX 解析但输出 MathML，所以分享页不用加载任何脚本、导出 HTML 与 PDF 也不用带字体；解析失败的公式标红并保留源码，不会白屏。`$5 到 $10` 这类货币写法不会被误认成公式
-- **左栏是一整列，标签不再压过目录树**：侧栏从标题栏底下一直到底，标签条只在右侧工作区里。关掉全部标签后树还在原处，不用再「重新打开工作区」
-- **点左栏顶部的工作区名改成居中弹窗**：列出所有工作区并标出当前这个，打开文件夹 / 打开文件 / 分享目录 / 移除都在里面。下拉框贴在按钮边上，工作区一多就被窗口边缘裁掉
-- **搜索默认只搜当前工作区**：输入框右边一个按钮可切「全部工作区」。只搜当前时不光结果更准，也不用在启动时替其它库读一遍整库正文；切到「全部」才开始建它们的索引
-- **搜到别的库的文档，打开后左栏跟着切过去**：人到了那篇文档，树也在那个库里，不会出现「正文是 B 的、左栏还是 A 的」
+- **容器版与 git 功能移除**：本地服务（MCP 与局域网临时分享）完全保留；克隆仓库、切分支、拉取这些 git 操作已去掉，工作区管理不受影响
+
+#### 完整变更
+
+- **旧文档不用改，但会被提醒**：含旧组件写法的文档照常打开（`<at-*>` 标签渲染为空白，数据仍在 frontmatter），导出 Markdown 时会提示有几处应当迁移
+- **切工作区不再卡住好几秒**：`docs.config.yaml` 里的 `exclude` 之前根本没被读，内容根里藏着子仓或构建产物的库（比如 `repo/` 下有个 Rust `target/`）会被整棵扫一遍。实测一个三千目录的库，扫描从 2099ms 降到 109ms；扫描也改成异步，切换期间窗口照常响应
+- **跨工作区切标签不再闪两下**：以前会先把左侧目录树整体折叠、再展开，正文也是先出现、后跳滚动位置。现在换库时左栏显示骨架而不是旧树，正文定位完成后才淡入——一次切换只有一次可见变化
+- **长文档的代码高亮不再冻住界面**：一份二十来个代码块的文档，以前会产生一个接近两秒的卡顿。现在按块分批让出，最长单次卡顿降到 200ms 上下
+- **搜索默认只搜当前工作区**：输入框右边一个按钮可切「全部工作区」。只搜当前时不光结果更准，也不用在启动时替其它库读一遍整库正文；搜到别的库的文档，打开后左栏跟着切过去
+- **左上角有了「菜单」入口**：Windows / Linux 没有原生菜单条，以前「添加文档目录」只能靠命令面板搜。现在标题栏左上角一个菜单图标，里面有添加文档目录 / 打开文件 / 切换工作区
 - **`Ctrl+1` 改成切换工作区**：以前它跳到「工作区首页」，而那个入口在树里点一下就有；切换工作区反倒是唯一没有键盘通道的高频动作
-- **修好本页目录跑到窗口底部**：改成两行布局（标签条一行、画布与大目并排）后，大纲被排到了画布下方。现在它是右侧定宽的一列
+- **标签条只在右侧工作区里**：侧栏占满标题栏以下的全部高度，关掉全部标签后树还在原处，不用再「重新打开工作区」
+- **修好本页目录跑到窗口底部**：改成两行布局（标签条一行、画布与大纲并排）后，大纲被排到了画布下方；现在它是右侧定宽的一列
 - **树的工具按钮靠右**：定位 / 展开所选 / 全部收起 / 排序这几个是「对整棵树的操作」，右对齐才与标签条、正文的边界一致；工作区名也不再在树里重复一遍（顶部切换器已经有了）
-- **工作区弹窗的底栏不再错行**：正向操作（开目录 / 开文件 / 分享）在左，移除单独靠右，一行放得下
+- **工作区弹窗的底栏不再错行、卡片悬浮不再出现深色竖条**：正向操作（开目录 / 开文件 / 分享）在左，移除单独靠右，一行放得下；悬停底色改成打在整张卡片上
 
 ### English
 
+- **Focused as a plain Markdown editor**: the custom component system is retired and documents use standard syntax — mermaid for flows and state machines, Markdown tables for fields, native `<details>` for collapsing, `<iframe sandbox>` for interactive diagrams. All of it is readable in Obsidian, Typora or on GitHub, not only in docvi
+- **The sidebar is a permanent single-workspace navigator**: the library start screen is gone and the tree spans from below the title bar to the bottom. A switcher at the top decides which workspace is shown; clicking it opens a centered dialog with open folder / open file / share / remove. Switching workspaces **never resets tabs**, and the sidebar stays visible on the settings page
+- **Tabs are now preview/pinned, and switching no longer flashes**: a single click opens a document in an italic preview tab, and double-clicking (or starting to edit) pins it, so ten documents in a row no longer leave ten tabs behind. The reading view is reused across tabs instead of being torn down and rebuilt, so the position lands in place immediately
 - **Math formulas are supported**: `$E = mc^2$` inline, `$$` at line start for a block, TeX syntax. It parses with KaTeX but emits MathML, so shared pages need no extra script and exported HTML/PDF carry no font files; a formula that fails to parse is shown in red with its source kept instead of blanking the page. Money like `$5 to $10` is never mistaken for a formula
-- **The sidebar is one full-height column and tabs no longer run over the tree**: the tree spans from below the title bar to the bottom, with the tab strip only inside the right-hand area. Closing every tab leaves the tree where it was
-- **Clicking the workspace name opens a centered dialog** instead of a dropdown: it lists every workspace with the current one marked, plus open folder / open file / share folder / remove. A dropdown anchored to the button gets clipped by the window edge once there are a few workspaces
-- **Search is scoped to the current workspace by default**: a button next to the input switches to all workspaces. Staying local is both more accurate and avoids reading every other library's full text at startup; their indexes are only built after you switch
-- **Opening a result from another workspace brings the sidebar along**: you land on the document with the tree switched to its library, never "content from B, tree from A"
+- **Container build and git features removed**: the local service (MCP and LAN temporary sharing) is fully intact; cloning, branch switching and pulling are gone, while workspace management is unaffected
+
+#### Full changelog
+
+- **Old documents still open, with a heads-up**: files using the retired component syntax load fine (the `<at-*>` tags render blank; their data stays in frontmatter), and exporting Markdown reports how many spots are worth migrating
+- **Switching workspaces no longer freezes for seconds**: the `exclude` list in `docs.config.yaml` was never actually read, so a library that keeps a sub-repo or build output inside its content root (say a Rust `target/` under `repo/`) got scanned end to end. On a three-thousand-directory library the scan went from 2099 ms to 109 ms, and it now runs asynchronously so the window stays responsive while it happens
+- **Cross-workspace tab switches no longer flash twice**: the sidebar used to collapse the whole tree and then expand it again, while the document appeared first and jumped to its scroll position afterwards. The sidebar now shows a skeleton while the tree belongs to another workspace, and the document fades in only after it has landed — one visible change per switch
+- **Syntax highlighting no longer freezes the interface on long documents**: a document with a couple of dozen code blocks used to produce a single stall of nearly two seconds. It now yields every few blocks, bringing the longest stall down to roughly 200 ms
+- **Search is scoped to the current workspace by default**: a button next to the input switches to all workspaces. Staying local is both more accurate and avoids reading every other library's full text at startup; opening a result from another workspace brings the sidebar along
+- **The top left now has a menu entry**: Windows and Linux have no native menu bar, so "add document folder" used to be reachable only by searching the command palette. A menu icon at the top left now holds add folder / open file / switch workspace
 - **`Ctrl+1` now switches workspace**: it used to jump to the workspace landing page, which is one click away in the tree; switching workspaces was the one frequent action with no keyboard path
+- **The tab strip only spans the right-hand area**: the sidebar fills the full height below the title bar, so closing every tab leaves the tree where it was
 - **Fixed the outline panel dropping to the bottom of the window**: after the two-row layout (tab strip, then canvas beside the outline) the outline was being laid out below the canvas. It is now a fixed-width column on the right
 - **Tree tool buttons are right-aligned**: locate / expand selection / collapse all / sort act on the whole tree, so aligning them right matches the tab strip and content edges. The workspace name is no longer repeated inside the tree—the switcher at the top already shows it
-- **The workspace dialog footer no longer wraps**: forward actions (open folder / open file / share) on the left, remove alone on the right, all on one line
+- **The workspace dialog footer no longer wraps and cards no longer show a dark hover stripe**: forward actions (open folder / open file / share) on the left, remove alone on the right, all on one line; the hover background is applied to the whole card
 
 ## [0.9.0] - 2026-11-23
 

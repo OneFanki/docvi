@@ -23,11 +23,11 @@ export const LOCALES: Array<{ id: Locale; label: string }> = [
 type Dict = Record<string, string>
 
 const zh: Dict = {
-  'app.name': 'docvi',
   'app.plugins': '插件',
   'app.settings': '设置',
 
   'titlebar.palette': '命令面板',
+  'titlebar.fileMenu': '菜单',
   'titlebar.searchPlaceholder': '搜索文档或命令',
   'titlebar.toggleTree': '显示 / 隐藏目录树',
   'titlebar.toggleOutline': '显示 / 隐藏本页目录',
@@ -394,7 +394,8 @@ const zh: Dict = {
   'plugins.market.hoursAgo': '{count} 小时前更新',
   'plugins.market.daysAgo': '{count} 天前更新',
   'plugins.title': '插件',
-  'plugins.subtitle': '主题、组件包、Markdown 语法扩展都是插件。安装后立即生效，停用即完全卸载。',
+  'plugins.subtitle':
+    '插件目前承载主题：一个插件里可以有多套配色。安装后立即生效，停用即完全卸载。',
   'plugins.install': '从文件夹安装',
   'plugins.installed': '已安装',
   'plugins.builtin': '内置',
@@ -426,11 +427,11 @@ const zh: Dict = {
 }
 
 const en: Dict = {
-  'app.name': 'docvi',
   'app.plugins': 'Plugins',
   'app.settings': 'Settings',
 
   'titlebar.palette': 'Command palette',
+  'titlebar.fileMenu': 'Menu',
   'titlebar.searchPlaceholder': 'Search documents or commands',
   'titlebar.toggleTree': 'Show / hide file tree',
   'titlebar.toggleOutline': 'Show / hide outline',
@@ -810,7 +811,7 @@ const en: Dict = {
   'plugins.market.daysAgo': 'Updated {count} d ago',
   'plugins.title': 'Plugins',
   'plugins.subtitle':
-    'Themes, component packs and Markdown syntax extensions are all plugins. They take effect immediately and unload completely when disabled.',
+    'Plugins currently carry themes: one plugin can ship several color schemes. They take effect immediately and unload completely when disabled.',
   'plugins.install': 'Install from folder',
   'plugins.installed': 'Installed',
   'plugins.builtin': 'Built-in',

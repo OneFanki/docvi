@@ -300,6 +300,11 @@ const treeAvailable = computed(() => store.workspaces.length > 0)
 /** 侧栏实际渲染条件：可用 + 用户没折叠 */
 const showSidebar = computed(() => treeAvailable.value && showTree.value)
 
+/** 侧栏的树是否已经属于当前工作区（false = 正在换库，应显示骨架） */
+const treeReady = computed(
+  () => Boolean(store.activeWorkspaceId) && store.treeWorkspaceId === store.activeWorkspaceId,
+)
+
 /** 大纲只在阅读态有意义；编辑态下右侧面板会被收起 */
 const outlineAvailable = computed(() => view.value === 'reader' && !editing.value)
 const showOutlinePanel = computed(() => outlineAvailable.value && showOutline.value)
@@ -543,7 +548,7 @@ onMounted(async () => {
   const unsubscribe = window.docvi.onOpenPath(path => void openStandalone(path))
   unregisters.push(unsubscribe)
   /*
-   * 原生应用菜单动作（⌘W 关标签 / ⌘, 设置 / ⌘O 打开文件 / ⌘/ 快捷键）。
+   * 原生应用菜单动作（⌘W 关标签 / ⌘, 设置 / ⌘O 打开文件 / ⌘⇧O 添加目录 / ⌘/ 快捷键）。
    * 菜单加速键由主进程接管，页面收不到同名按键，只能由这条通道执行。
    */
   unregisters.push(
@@ -551,6 +556,7 @@ onMounted(async () => {
       if (action === 'settings') openSettings('general')
       else if (action === 'shortcuts') shortcutsOpen.value = true
       else if (action === 'openFile') void openFileDialog()
+      else if (action === 'openFolder') void addWorkspace()
       else if (action === 'closeTab' && tabs.activeId) void closeTab(tabs.activeId)
     }) ?? (() => undefined),
   )
@@ -761,8 +767,16 @@ async function onWorkspaceFilesChanged(change: WorkspaceFilesChange): Promise<vo
    * 图片改了，引用它的文档不需要重读（正文没变）。
    */
   if (affectsTree(change.paths)) {
-    // 1) 侧栏目录树。树是单槽位：显示的是最近打开的工作区，不是它就不必重扫
-    if (store.treeWorkspaceId === change.workspaceId) {
+    // 1) 侧栏目录树。树是单槽位：显示的是最近打开的工作区，不是它就不必重扫。
+    /*
+     * 还必须同时是**当前激活**的工作区：换库窗口里 treeWorkspaceId 仍指向旧库，
+     * 此时旧库的文件事件会抢走 treeSeq，把新库在途的扫描结果当作过时挤掉，
+     * 树就会永久停在旧库。
+     */
+    if (
+      store.treeWorkspaceId === change.workspaceId &&
+      store.activeWorkspaceId === change.workspaceId
+    ) {
       await store.loadTree(change.workspaceId, { quiet: true })
     }
     // 2) 搜索索引：先作废，等这批写盘安静下来再重建
@@ -913,15 +927,14 @@ async function ensureTabReady(tab: TabRecord): Promise<boolean> {
     const workspace = store.workspaces.find(item => item.id === tab.workspaceId)
     if (!workspace) return false
     /*
-     * 树的装载条件不是「activeWorkspaceId 变了」，而是「这棵树的归属不是它」。
-     * 启动时不再预扫树，首个工作区打开时 activeWorkspaceId 可能已经等于它，
-     * 只看前者会让树保持为空（用户看到「还没有打开文档」）。
+     * 树与正文并行：ensureDocLoaded 只按 workspaceId + relPath 读盘，不依赖树。
+     * 串行时跨库切标签要白等一次整库目录扫描，正文期间是「打开文件…」空态。
+     * 树扫描的必要性判据是 treeWorkspaceId（不是 activeWorkspaceId）。
      */
-    if (store.treeWorkspaceId !== tab.workspaceId) {
-      await store.openWorkspace(tab.workspaceId)
-    }
-    // 顶层目录默认展开（只播种一次；用户手动折叠后不再重置）
-    store.ensureTreeExpandedSeeded()
+    const treeTask =
+      store.treeWorkspaceId === tab.workspaceId
+        ? Promise.resolve()
+        : store.openWorkspace(tab.workspaceId)
     /*
      * 只索引**当前**工作区。
      *
@@ -930,6 +943,10 @@ async function ensureTabReady(tab: TabRecord): Promise<boolean> {
      * 见 onPaletteIndexAll。这次 `void` 不 await，打开文档不被索引拖慢。
      */
     void searchIndex.index(tab.workspaceId)
+    const ref = tabs.currentDocOf(tab.id)
+    const docTask = ref ? ensureDocLoaded(ref) : Promise.resolve(true)
+    const [, loaded] = await Promise.all([treeTask, docTask])
+    return loaded
   }
   const ref = tabs.currentDocOf(tab.id)
   if (!ref) {
@@ -1064,6 +1081,17 @@ async function activateTab(id: string): Promise<void> {
     tabs.close(tab.id)
     return
   }
+  /*
+   * 这一次兜底**不能省**。
+   *
+   * 前两次校正（`contentReady` / `rendered`）各自都有前提：前者是 `early`，只能
+   * 按源行定位到**块的起点**（块内偏移丢失）；后者一旦拿到视图切换锚点就直接
+   * `return`，根本走不到像素分支。实测一份长文档滚到 900px，只靠这两次会停在 95px。
+   *
+   * 只有这里是在渲染与高亮全部结束、高度稳定之后跑的，`chooseRestoreStrategy`
+   * 此时能拿到「排版签名一致」→ 走像素精确恢复。代价是长文档多一次位置落定，
+   * 但少了它就是「切回来位置不对」——位置正确优先于「只变一次」。
+   */
   await restoreScroll()
 }
 
@@ -1135,7 +1163,7 @@ function onTreeExpandedChange(expanded: string[]): void {
 }
 
 /*
- * 弹窗里的三个管理动作：先关窗再执行。
+ * 弹窗里的管理动作：先关窗再执行。
  *
  * 关窗是必须的：它们都会弹系统目录框或确认框，两层浮层叠在一起时
  * 「刚点的是哪个窗口」会立刻变得难以判断。
@@ -1150,14 +1178,16 @@ function onWorkspaceDialogOpenFile(): void {
   void openFileDialog()
 }
 
-function onWorkspaceDialogShare(): void {
+/** 分享指定工作区的目录（不必先切过去——那会顺带换掉整棵树） */
+function onWorkspaceDialogShare(id: string): void {
   workspaceDialogOpen.value = false
-  if (store.activeWorkspaceId) shareWorkspace(store.activeWorkspaceId)
+  shareWorkspace(id)
 }
 
-function onWorkspaceDialogRemove(): void {
+/** 移除指定工作区；`removeWorkspace` 自带确认框，这里只管关掉自己 */
+function onWorkspaceDialogRemove(id: string): void {
   workspaceDialogOpen.value = false
-  if (store.activeWorkspaceId) void removeWorkspace(store.activeWorkspaceId)
+  void removeWorkspace(id)
 }
 
 /**
@@ -2396,6 +2426,49 @@ function collapseAll(): void {
 const treeSortMode = computed<TreeSortMode>(() => store.activeWorkspace?.treeSort ?? 'manual')
 
 /**
+ * 标题栏「文件」菜单（仅 Windows/Linux）。
+ *
+ * 为什么需要它：这两个平台没有原生应用菜单条（主进程的 `installApplicationMenu`
+ * 只对 macOS 生效），左上角原本只有品牌标记。「添加文档目录」于是只剩命令面板
+ * 一条路——而用户的肌肉记忆是去左上角找「文件 / 打开文件夹」，找不到就以为
+ * 这个应用不能打开别的目录。
+ *
+ * 菜单项与 macOS 原生「文件」菜单保持一致，不另起一套命名。
+ */
+const fileMenu = ref({ open: false, x: 0, y: 0 })
+/** TitleBar 暴露出来的按钮元素：既用来量位置，也告诉菜单「点它不算点外部」 */
+const fileMenuAnchor = ref<{ fileButton: HTMLElement | null } | null>(null)
+const fileMenuButton = computed(() => fileMenuAnchor.value?.fileButton ?? null)
+
+function toggleFileMenu(): void {
+  if (fileMenu.value.open) {
+    fileMenu.value = { ...fileMenu.value, open: false }
+    return
+  }
+  const rect = fileMenuButton.value?.getBoundingClientRect()
+  if (!rect) return
+  fileMenu.value = { open: true, x: rect.left, y: rect.bottom + 4 }
+}
+
+const fileMenuItems = computed<MenuItem[]>(() => [
+  { id: 'addFolder', label: t('cmd.openFolder') },
+  { id: 'openFile', label: t('cmd.openFile'), hint: `${MOD_LABEL}+O` },
+  {
+    id: 'switchWorkspace',
+    label: t('cmd.switchWorkspace'),
+    hint: `${MOD_LABEL}+1`,
+    separatorBefore: true,
+  },
+])
+
+function onFileMenuSelect(id: string): void {
+  fileMenu.value = { ...fileMenu.value, open: false }
+  if (id === 'addFolder') void addWorkspace()
+  else if (id === 'openFile') void openFileDialog()
+  else if (id === 'switchWorkspace') openWorkspaceDialog()
+}
+
+/**
  * 排序下拉面板的位置。
  *
  * 为什么不做「点一下直接翻转」：只有两个选项时翻转勉强够用，但用户看不出
@@ -3275,15 +3348,18 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
 <template>
   <div class="shell" @dragover.prevent @drop.prevent="onDrop">
     <TitleBar
+      ref="fileMenuAnchor"
       :tree-available="treeAvailable"
       :tree-visible="showTree"
       :outline-available="outlineAvailable"
       :outline-visible="showOutline"
+      :file-menu-open="fileMenu.open"
       @open-palette="paletteOpen = true"
       @open-settings="openSettings('general')"
       @open-plugins="openPlugins"
       @toggle-tree="showTree = !showTree"
       @toggle-outline="showOutline = !showOutline"
+      @file-menu="toggleFileMenu"
     />
 
     <div class="shell__body">
@@ -3295,8 +3371,13 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
       -->
       <aside v-if="showSidebar" class="sidebar">
         <!--
-          工作区切换器（ADR-0008）：左栏固定只显示**一个**工作区，这里换的是树，
-          不是标签。多工作区的标签共存，标签属于哪个工作区与左栏显示谁无关。
+          工作区切换器 + 树工具条（ADR-0008）：左栏固定只显示**一个**工作区，
+          这里换的是树，不是标签。多工作区的标签共存，标签属于哪个工作区与左栏
+          显示谁无关。
+
+          两者放同一行：工具条原先在树上方另起一行、靠右对齐，左侧整片留白，
+          看起来像「少了一半东西」。工作区名本身是一个定宽可伸缩的控件，
+          把工具接在它右边正好填满这一行，也不再多吃 30px 纵向空间。
         -->
         <div class="sidebar__ws">
           <button
@@ -3311,14 +3392,73 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
             <span class="sidebar__ws-name">{{ currentWorkspaceName || t('ws.empty') }}</span>
             <ChevronDown :size="13" :stroke-width="1.8" aria-hidden="true" />
           </button>
+          <!--
+            排序切换放在定位按钮之前：它改的是「整棵树的呈现顺序」，
+            优先级高于下面三个「在树里找位置」的动作。
+
+            排序用带勾选态的面板而不是「点一下翻转」：只有两个选项时翻转勉强
+            够用，但用户看不出当前是哪一种。图标反映当前方式，作为面板之外的
+            辅助提示。
+          -->
+          <div v-if="store.activeWorkspaceId" class="sidebar__ws-tools">
+            <button
+              ref="treeSortButton"
+              v-tooltip="t('tree.sort')"
+              class="tree-tools__btn"
+              :class="{ 'is-on': treeSortMode === 'mtime' }"
+              type="button"
+              :disabled="!treeReady"
+              :aria-label="t('tree.sort')"
+              :aria-haspopup="true"
+              :aria-expanded="treeSortMenu.open"
+              @click="toggleTreeSortMenu"
+            >
+              <ClockArrowDown v-if="treeSortMode === 'mtime'" :size="13" :stroke-width="1.8" />
+              <ListOrdered v-else :size="13" :stroke-width="1.8" />
+            </button>
+            <button
+              v-tooltip="t('tree.reveal')"
+              class="tree-tools__btn"
+              type="button"
+              :disabled="!treeReady || !activeRef?.relPath"
+              :aria-label="t('tree.reveal')"
+              @click="revealActive"
+            >
+              <LocateFixed :size="13" :stroke-width="1.8" />
+            </button>
+            <button
+              v-tooltip="t('tree.expandChecked')"
+              class="tree-tools__btn"
+              type="button"
+              :disabled="!treeReady || !treeSelection.length"
+              :aria-label="t('tree.expandChecked')"
+              @click="expandChecked"
+            >
+              <ChevronsDown :size="13" :stroke-width="1.8" />
+            </button>
+            <button
+              v-tooltip="t('tree.collapseAll')"
+              class="tree-tools__btn"
+              type="button"
+              :disabled="!treeReady || !store.currentExpanded.length"
+              :aria-label="t('tree.collapseAll')"
+              @click="collapseAll"
+            >
+              <ChevronsDownUp :size="13" :stroke-width="1.8" />
+            </button>
+          </div>
         </div>
         <!--
           当前工作区的文档层。新建入口只有右键菜单（目标跟随右键节点）；空工作区
-          没有节点可右键，由树内空状态里的按钮兜底。定位 / 展开所选 / 全部收起在
-          DocTree 头部。
+          没有节点可右键，由树内空状态里的按钮兜底。
         -->
         <div v-if="store.activeWorkspaceId" class="sidebar__tree">
+          <!-- 换库进行中：旧树不该被渲染（它会被套上另一套展开集合而整体折叠） -->
+          <div v-if="!treeReady" class="tree__skeleton" aria-hidden="true">
+            <span v-for="n in 6" :key="n" class="tree__skeleton-row" />
+          </div>
           <DocTree
+            v-else
             :nodes="store.tree"
             :selected-path="activeRef?.relPath ?? null"
             :expanded="store.currentExpanded"
@@ -3332,62 +3472,6 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
             @move-requests="onTreeMove"
             @fs-action="onTreeFsAction"
           >
-            <template #tools>
-              <!--
-                排序切换放在定位按钮之前：它改的是「整棵树的呈现顺序」，
-                优先级高于下面三个「在树里找位置」的动作。
-              -->
-              <!--
-                排序：点开一个带勾选态的面板，而不是「点一下翻转」。
-                翻转在只有两个选项时勉强够用，但用户看不出当前是哪一种。
-                图标反映当前方式，作为面板之外的辅助提示。
-              -->
-              <button
-                ref="treeSortButton"
-                v-tooltip="t('tree.sort')"
-                class="tree-tools__btn"
-                :class="{ 'is-on': treeSortMode === 'mtime' }"
-                type="button"
-                :aria-label="t('tree.sort')"
-                :aria-haspopup="true"
-                :aria-expanded="treeSortMenu.open"
-                @click="toggleTreeSortMenu"
-              >
-                <ClockArrowDown v-if="treeSortMode === 'mtime'" :size="13" :stroke-width="1.8" />
-                <ListOrdered v-else :size="13" :stroke-width="1.8" />
-              </button>
-              <button
-                v-tooltip="t('tree.reveal')"
-                class="tree-tools__btn"
-                type="button"
-                :disabled="!activeRef?.relPath"
-                :aria-label="t('tree.reveal')"
-                @click="revealActive"
-              >
-                <LocateFixed :size="13" :stroke-width="1.8" />
-              </button>
-              <button
-                v-if="true"
-                v-tooltip="t('tree.expandChecked')"
-                class="tree-tools__btn"
-                type="button"
-                :disabled="!treeSelection.length"
-                :aria-label="t('tree.expandChecked')"
-                @click="expandChecked"
-              >
-                <ChevronsDown :size="13" :stroke-width="1.8" />
-              </button>
-              <button
-                v-tooltip="t('tree.collapseAll')"
-                class="tree-tools__btn"
-                type="button"
-                :disabled="!store.currentExpanded.length"
-                :aria-label="t('tree.collapseAll')"
-                @click="collapseAll"
-              >
-                <ChevronsDownUp :size="13" :stroke-width="1.8" />
-              </button>
-            </template>
             <template #empty>
               {{ t('empty.tree') }}
               <button
@@ -3682,6 +3766,20 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
     />
 
     <!--
+      标题栏「文件」菜单（仅 Windows/Linux）：菜单项与 macOS 原生菜单对齐。
+      TitleBar 在 macOS 上不渲染那个按钮，所以这里开着也点不到。
+    -->
+    <ContextMenu
+      :open="fileMenu.open"
+      :x="fileMenu.x"
+      :y="fileMenu.y"
+      :items="fileMenuItems"
+      :anchor="fileMenuButton"
+      @select="onFileMenuSelect"
+      @close="fileMenu.open = false"
+    />
+
+    <!--
       目录树排序面板：与 ThemeMenu 同一套「按钮 → 下拉 → 勾选」形态。
       只给两个选项，但勾选态让「现在用的是哪种」一眼可见——切换式按钮做不到这点。
     -->
@@ -3801,41 +3899,64 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
 }
 
 /*
- * 工作区切换器（ADR-0008）：左栏固定只显示一个工作区，这里是它唯一的「身份」。
+ * 工作区切换器 + 树工具条（ADR-0008）：左栏固定只显示一个工作区，这里是它唯一的「身份」。
  *
  * 一条细线与下方树分隔：上面是「当前在哪个库」，下面是「库里有什么」。
  * 没有这条线，切换器会被读成树的第一行。
+ *
+ * 工具条接在工作区名右边、同一行：早期它另起一行靠右对齐，左侧整片留白，
+ * 看着像排版漏了一块；同一行既填满宽度，也省下 30px 纵向空间。
  */
 .sidebar__ws {
   flex: none;
-  padding: 6px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 6px 6px 6px;
   border-bottom: 1px solid var(--dv-ui-line-soft);
 }
 
+/*
+ * 工作区按钮必须**看起来像控件**，不能像小节标题。
+ *
+ * 早先它是 11px / 无边框 / 全透明背景——这套视觉语言在左栏里恰好等于
+ * 「分区标题」，用户根本不会想到去点它。而它承载的是「换库 / 加目录」这个
+ * 入口（另一个入口在标题栏的「文件」菜单里）。加边框与常驻底色之后，
+ * 它与下方的树行有了明确的层级差。
+ */
 .sidebar__ws-btn {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-  padding: 5px 6px;
-  border: none;
+  padding: 5px 7px;
+  border: 1px solid var(--dv-ui-line-soft);
   border-radius: var(--dv-ui-radius-sm);
-  background: transparent;
+  background: var(--dv-ui-surface-2);
   color: var(--dv-ui-text-2);
   font: inherit;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
   text-align: left;
   cursor: pointer;
   transition:
     background var(--dv-ui-dur-1) var(--dv-ui-ease),
+    border-color var(--dv-ui-dur-1) var(--dv-ui-ease),
     color var(--dv-ui-dur-1) var(--dv-ui-ease);
 }
 
 .sidebar__ws-btn:hover {
-  background: var(--dv-ui-surface-2);
+  border-color: var(--dv-ui-line);
+  background: var(--dv-ui-surface-3);
+  color: var(--dv-ui-text);
+}
+
+/* 菜单/弹窗开着时保持点亮，和标题栏图标按钮的行为一致 */
+.sidebar__ws-btn[aria-expanded='true'] {
+  border-color: var(--dv-ui-line);
+  background: var(--dv-ui-surface-3);
   color: var(--dv-ui-text);
 }
 
@@ -3852,6 +3973,14 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
   white-space: nowrap;
 }
 
+/* 工具条不收缩：窗口再窄也不该把四个图标挤成两条 */
+.sidebar__ws-tools {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+}
+
 /* 树单独一层滚动：底部「最近打开」要是常驻的，不能跟着树一起被滚走 */
 .sidebar__tree {
   flex: 1;
@@ -3860,6 +3989,62 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
   flex-direction: column;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+/* 换库时的树骨架：替代「旧树被新展开集合折叠」的中间画面 */
+.tree__skeleton {
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tree__skeleton-row {
+  height: 12px;
+  border-radius: 3px;
+  background: var(--dv-ui-surface-3);
+  animation: tree-skeleton-pulse 1.2s ease-in-out infinite;
+}
+
+/* 逐行错开宽度，看起来像真实目录层级而不是一排等长条 */
+.tree__skeleton-row:nth-child(1) {
+  width: 58%;
+}
+.tree__skeleton-row:nth-child(2) {
+  width: 74%;
+  margin-left: 12px;
+}
+.tree__skeleton-row:nth-child(3) {
+  width: 66%;
+  margin-left: 12px;
+}
+.tree__skeleton-row:nth-child(4) {
+  width: 50%;
+  margin-left: 24px;
+}
+.tree__skeleton-row:nth-child(5) {
+  width: 70%;
+  margin-left: 12px;
+}
+.tree__skeleton-row:nth-child(6) {
+  width: 62%;
+}
+
+@keyframes tree-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tree__skeleton-row {
+    animation: none;
+    opacity: 0.6;
+  }
 }
 
 /* 树为空时的新建入口：空状态由 DocTree 的 #empty 插槽渲染，这里只给按钮样式 */
@@ -3957,8 +4142,8 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
 }
 
 /*
- * 目录树工具条按钮：定位当前文档 / 展开所选 / 全部收起。
- * 通过 DocTree 的 tools slot 放在「工作区名」同一行右侧；新建已下沉到
+ * 目录树工具条按钮：排序 / 定位当前文档 / 展开所选 / 全部收起。
+ * 与「工作区名」同行，紧接在它右边（见 .sidebar__ws）；新建已下沉到
  * 右键菜单（目标跟随节点），不再占工具条。
  */
 .tree-tools__btn {

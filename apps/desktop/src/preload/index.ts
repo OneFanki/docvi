@@ -106,7 +106,13 @@ const api: DocviApi = {
    * 不让菜单通道变成「任意动作注入」。
    */
   onMenuAction: callback => {
-    const allowed = new Set<MenuAction>(['settings', 'shortcuts', 'openFile', 'closeTab'])
+    const allowed = new Set<MenuAction>([
+      'settings',
+      'shortcuts',
+      'openFile',
+      'openFolder',
+      'closeTab',
+    ])
     const listener = (_event: unknown, payload: unknown): void => {
       if (typeof payload === 'string' && allowed.has(payload as MenuAction)) {
         callback(payload as MenuAction)

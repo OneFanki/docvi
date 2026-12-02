@@ -589,7 +589,7 @@ export interface ImageImportResult {
  * 菜单加速键由主进程接管，页面收不到同一个按键；能落到渲染层的动作只列在
  * 这里，主进程与 preload 都按这份白名单校验，避免通道被误用时执行任意字符串。
  */
-export type MenuAction = 'settings' | 'shortcuts' | 'openFile' | 'closeTab'
+export type MenuAction = 'settings' | 'shortcuts' | 'openFile' | 'openFolder' | 'closeTab'
 
 /** preload 经 contextBridge 暴露给渲染进程的完整表面。 */
 export interface DocviApi {

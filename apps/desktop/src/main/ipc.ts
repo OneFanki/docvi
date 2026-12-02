@@ -301,12 +301,12 @@ export function registerIpc(
     return ok(null)
   })
 
-  ipcMain.handle(IPC.treeList, (_event, workspaceId: unknown) => {
+  ipcMain.handle(IPC.treeList, async (_event, workspaceId: unknown) => {
     try {
       if (typeof workspaceId !== 'string') return fail('E_INVALID', 'workspaceId 必须是字符串')
       const entry = store.find(workspaceId)
       if (!entry) return fail('E_NOT_FOUND', '工作区不存在')
-      return ok(scanTree(entry.root, entry.treeSort ?? 'manual'))
+      return ok(await scanTree(entry.root, entry.treeSort ?? 'manual'))
     } catch (error) {
       return toFailure(error)
     }
@@ -597,12 +597,12 @@ export function registerIpc(
     }
   })
 
-  ipcMain.handle(IPC.searchCorpus, (_event, workspaceId: unknown) => {
+  ipcMain.handle(IPC.searchCorpus, async (_event, workspaceId: unknown) => {
     try {
       if (typeof workspaceId !== 'string') return fail('E_INVALID', 'workspaceId 必须是字符串')
       const entry = store.find(workspaceId)
       if (!entry) return fail('E_NOT_FOUND', '工作区不存在')
-      return ok(collectSearchCorpus(entry.root))
+      return ok(await collectSearchCorpus(entry.root))
     } catch (error) {
       return toFailure(error)
     }

@@ -397,6 +397,49 @@ watch(
   },
 )
 
+/*
+ * 正文的「揭开」门控。
+ *
+ * 换文档后正文会先以「块起点」进入 DOM，高亮 / 图表 pass 期间还要让出几帧；
+ * 若此时内容可见，用户会先看到偏上的位置、再看到它跳到位。所以：定位没完成
+ * 之前把正文藏起来（opacity 0，仍参与布局与滚动），骨架盖在上面；等
+ * `emit('rendered')`（宿主此刻已做像素精确恢复）之后再揭开。
+ *
+ * 只在**文档路径变化**时门控：主题切换、同文档重读也会走同一个 watch，
+ * 那种情况正文本来就在原处，闪一下骨架反而是噪音。
+ */
+const revealing = ref(false)
+const showSkeleton = ref(false)
+let skeletonTimer: ReturnType<typeof setTimeout> | null = null
+/**
+ * 上一次渲染的文档（用绝对路径而不是 `doc.path`）。
+ *
+ * 两个工作区可以有同名相对路径（各有一份 `index.md`），只比 `path` 会把
+ * 「换库打开同名文档」误判成同文档重渲染，那种情况正需要门控。
+ */
+let lastRenderedPath: string | null = null
+/** 骨架淡出时长，与 CSS 里的 transition 保持一致 */
+const SKELETON_FADE_MS = 120
+
+function beginDocSwitch(): void {
+  if (skeletonTimer !== null) {
+    clearTimeout(skeletonTimer)
+    skeletonTimer = null
+  }
+  revealing.value = false
+  showSkeleton.value = true
+}
+
+function finishDocSwitch(): void {
+  revealing.value = true
+  if (skeletonTimer !== null) clearTimeout(skeletonTimer)
+  // 交叉淡入：正文 opacity 0→1、骨架 1→0 同时进行，结束后再摘掉骨架节点
+  skeletonTimer = setTimeout(() => {
+    showSkeleton.value = false
+    skeletonTimer = null
+  }, SKELETON_FADE_MS)
+}
+
 watch(
   () => [props.doc, props.assetPrefix, props.sourceLines, themeTick.value] as const,
   async ([doc]) => {
@@ -406,9 +449,14 @@ watch(
 
     if (!doc) {
       rendered.value = null
+      showSkeleton.value = false
       emit('outline', [])
       return
     }
+
+    const pathChanged = doc.absolutePath !== lastRenderedPath
+    lastRenderedPath = doc.absolutePath
+    if (pathChanged) beginDocSwitch()
 
     /*
      * 换文档（含切标签复用本实例）时先把滚动归零。
@@ -449,40 +497,58 @@ watch(
     await nextTick()
     if (current !== generation) return
 
-    const surface = host.value?.querySelector<HTMLElement>('.at-doc')
-    if (!surface) return
-
-    /*
-     * 立刻通知宿主落位：此刻 DOM 已经可测量，而下面的高亮 / 图表还要
-     * await 动态导入，会让出事件循环——一旦让出，浏览器就把「顶部」画出来了。
-     * 所以恢复滚动必须抢在这两个 pass 之前，不能等 `rendered`。
-     */
-    emit('contentReady', { path: doc.path })
-
-    // 异步 pass：代际令牌失效则直接丢弃结果
     try {
-      await highlightPass(surface)
-      if (current !== generation) return
-      await mermaidPass(surface, { expandable: true })
-    } catch (error) {
-      console.warn('[reader] 异步渲染失败', error)
-    }
-    if (current !== generation) return
+      const surface = host.value?.querySelector<HTMLElement>('.at-doc')
+      if (!surface) return
 
-    // 查找条开着时，新文档要重新算命中
-    if (findQuery.value) runFind()
-    /*
-     * 在这里收尾而不是更早：用户感知的「渲染完成」包含高亮与图表都画出来。
-     * 块数取的是已挂载的正文规模，用来区分「小文档也慢」与「大文档才慢」。
-     */
-    finishRender()
-    emit('rendered', { path: doc.path, title: result.h1 ?? doc.path.split('/').pop() ?? doc.path })
+      /*
+       * 立刻通知宿主落位：此刻 DOM 已经可测量，而下面的高亮 / 图表还要
+       * await 动态导入，会让出事件循环——一旦让出，浏览器就把「顶部」画出来了。
+       * 所以恢复滚动必须抢在这两个 pass 之前，不能等 `rendered`。
+       */
+      emit('contentReady', { path: doc.path })
+
+      // 异步 pass：代际令牌失效则直接丢弃结果
+      try {
+        await highlightPass(surface)
+        if (current !== generation) return
+        await mermaidPass(surface, { expandable: true })
+      } catch (error) {
+        console.warn('[reader] 异步渲染失败', error)
+      }
+      if (current !== generation) return
+
+      // 查找条开着时，新文档要重新算命中
+      if (findQuery.value) runFind()
+      /*
+       * 在这里收尾而不是更早：用户感知的「渲染完成」包含高亮与图表都画出来。
+       * 块数取的是已挂载的正文规模，用来区分「小文档也慢」与「大文档才慢」。
+       */
+      finishRender()
+      emit('rendered', {
+        path: doc.path,
+        title: result.h1 ?? doc.path.split('/').pop() ?? doc.path,
+      })
+    } finally {
+      /*
+       * 只有「本次渲染仍然是最新的一次」才揭开。代际失效时说明用户已经切到
+       * 下一篇，那一篇自己会管理门控；这里若抢先揭开，会露出半成品。
+       * 放在 finally 而不是末尾：中途 `return`（surface 取不到、代际失效）时
+       * 也不能把骨架永久留在屏幕上。
+       */
+      if (current === generation) finishDocSwitch()
+    }
   },
   { immediate: true },
 )
 
 onBeforeUnmount(() => {
   generation += 1
+  /* 骨架淡出的定时器必须清掉：卸载后再触发会写已销毁的 ref */
+  if (skeletonTimer !== null) {
+    clearTimeout(skeletonTimer)
+    skeletonTimer = null
+  }
   clearMatches()
   /* 卸载前把最后一段未上报的滚动位置发出去，否则关闭/切换会丢最后几十像素 */
   flushScroll()
@@ -797,6 +863,7 @@ defineExpose({
         v-else
         ref="host"
         class="reader__page"
+        :class="{ 'is-revealed': revealing }"
         @click="onContentClick"
         @docvi-mermaid-expand="onMermaidExpand"
       >
@@ -858,6 +925,22 @@ defineExpose({
           <span class="reader__copied">已复制 {{ copiedLang }}</span>
         </footer>
       </article>
+    </div>
+
+    <!--
+      正文还没落到目标位置时的占位。盖在滚动容器之上（绝对定位），
+      所以滚到哪个位置看到的都是同一块骨架，不会随文档滚动跑掉。
+    -->
+    <div
+      v-if="doc && showSkeleton"
+      class="reader__skeleton"
+      :class="{ 'is-leaving': revealing }"
+      aria-hidden="true"
+    >
+      <div class="reader__skeleton-inner">
+        <span class="reader__skeleton-bar reader__skeleton-bar--title" />
+        <span v-for="n in 12" :key="n" class="reader__skeleton-bar" />
+      </div>
     </div>
 
     <!--
@@ -1016,10 +1099,96 @@ defineExpose({
  * `:global()` 包裹**整条**选择器，写成「全局祖先 + 局部后代」会被编译成
  * 只对 html 生效——实测给 <html> 加了 40px padding，整个窗口缩成 604px。
  */
+/*
+ * 揭开门控：正文默认不可见（仍参与布局，滚动位置照常设置），
+ * 定位完成后淡入。硬切会让「骨架 → 正文」看起来像一次白闪。
+ */
 .reader__page {
   max-width: var(--dv-content-max, none);
   margin: 0 auto;
   padding: 40px 32px 96px;
+  opacity: 0;
+  transition: opacity 120ms var(--dv-ui-ease);
+}
+
+.reader__page.is-revealed {
+  opacity: 1;
+}
+
+/*
+ * 骨架：绝对定位盖在滚动容器上，不随正文滚动。
+ * 底色必须与阅读区一致，否则交叉淡入时会看到两种背景在叠。
+ */
+.reader__skeleton {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: var(--dv-doc-bg, var(--dv-ui-bg));
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 120ms var(--dv-ui-ease);
+}
+
+.reader__skeleton.is-leaving {
+  opacity: 0;
+}
+
+.reader__skeleton-inner {
+  max-width: var(--dv-content-max, none);
+  margin: 0 auto;
+  padding: 40px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.reader__skeleton-bar {
+  height: 12px;
+  border-radius: 3px;
+  background: var(--dv-ui-surface-3);
+  opacity: 0.45;
+  animation: reader-skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+.reader__skeleton-bar--title {
+  height: 24px;
+  width: 46%;
+  margin-bottom: 8px;
+}
+
+/* 逐行错开宽度：等长条看起来像表格，错落的更像正文段落 */
+.reader__skeleton-bar:nth-child(3n) {
+  width: 94%;
+}
+.reader__skeleton-bar:nth-child(3n + 1) {
+  width: 78%;
+}
+.reader__skeleton-bar:nth-child(3n + 2) {
+  width: 88%;
+}
+.reader__skeleton-bar:nth-child(5n) {
+  width: 56%;
+}
+
+@keyframes reader-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reader__page,
+  .reader__skeleton {
+    transition: none;
+  }
+  .reader__skeleton-bar {
+    animation: none;
+    opacity: 0.4;
+  }
 }
 
 /*

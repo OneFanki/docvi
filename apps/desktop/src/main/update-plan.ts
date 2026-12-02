@@ -163,12 +163,16 @@ export interface ReleaseSectionLike {
 /**
  * 取「当前版本之后」到最新版之间的每一版，按版本从旧到新排列。
  *
- * 三条规则，每一条都有实际后果：
+ * 四条规则，每一条都有实际后果：
  *  1. **严格大于当前版本**。等于当前版本的不能出现——用户已经装着了，
  *     再列一遍会让人以为自己装的是旧的。
- *  2. **跳过预发布与草稿**。草稿不该泄露，预发布也不该被提示（用户装的是
- *     稳定版；把 `1.0.0-beta` 列进「你会得到什么」是错的）。
- *  3. **超上限时砍最旧的**，不是砍最新的。用户马上要装的是最新那版，
+ *  2. **跳过草稿**。草稿不该泄露。
+ *  3. **跳过预发布，但清单点名的目标版本例外**。默认不列预发布：用户装在
+ *     稳定版上，把 `1.0.0-beta` 列进「你会得到什么」是错的。但 `latest.json`
+ *     才是发布通道——它说「现在推这一版」时，哪怕 GitHub 标了 Pre-release，
+ *     也必须列出来。否则弹窗一边说「有新版本」、一边列不出版本，用户看到的
+ *     是「有更新，但不知道更新了什么」。
+ *  4. **超上限时砍最旧的**，不是砍最新的。用户马上要装的是最新那版，
  *     离它近的说明才是他真正关心的；砍掉的条数如实报出去。
  *
  * 排序按版本号数值而不是数组顺序：GitHub 的 `/releases` 通常已按时间倒序，
@@ -179,9 +183,12 @@ export function selectUpdateRange<T extends ReleaseSectionLike>(
   releases: readonly T[],
   compareVersions: (a: string, b: string) => number,
   limit: number = MAX_UPDATE_RELEASES,
+  /** 清单点名的目标版本；它即使被标成预发布也照列（见规则 3） */
+  target?: string,
 ): { sections: T[]; omitted: number } {
   const newer = releases
-    .filter(item => !item.draft && !item.prerelease)
+    .filter(item => !item.draft)
+    .filter(item => !item.prerelease || item.version === target)
     .filter(item => compareVersions(item.version, current) > 0)
     .sort((a, b) => compareVersions(a.version, b.version))
   const kept = newer.slice(Math.max(0, newer.length - limit))

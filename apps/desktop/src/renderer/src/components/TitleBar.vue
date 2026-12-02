@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Blocks, PanelLeft, PanelRight, Search, Settings } from 'lucide-vue-next'
+import { Blocks, Menu, PanelLeft, PanelRight, Search, Settings } from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
 
 import { useI18n } from '../lib/i18n'
@@ -29,6 +29,8 @@ defineProps<{
   treeVisible: boolean
   outlineAvailable: boolean
   outlineVisible: boolean
+  /** 「文件」菜单当前是否展开（父组件持有开合态，这里只用于 aria-expanded） */
+  fileMenuOpen: boolean
 }>()
 
 const emit = defineEmits<{
@@ -38,9 +40,19 @@ const emit = defineEmits<{
   openSettings: []
   /** 桌面端的插件中心（容器读者面没有安装能力，入口由父组件按宿主编排） */
   openPlugins: []
+  /** 打开「文件」菜单；菜单内容与定位由父组件负责 */
+  fileMenu: []
 }>()
 
 const { t } = useI18n()
+
+/**
+ * 菜单按钮元素：父组件的菜单面板要拿它当锚点算弹出位置。
+ * 只暴露 DOM 节点，不把菜单开合与菜单内容下沉到这里——标题栏只负责入口。
+ */
+const fileButton = ref<HTMLElement | null>(null)
+
+defineExpose({ fileButton })
 
 /**
  * 是否为开发版（未打包）。
@@ -58,57 +70,36 @@ onMounted(async () => {
 
 <template>
   <header class="titlebar" :class="{ 'is-mac': IS_MAC }">
-    <div class="titlebar__brand no-drag">
-      <!--
-        与应用图标同一套几何与配色（scripts/lib/logo.mjs 的 LOGO_MARK）：三张错位的
-        琥珀色文档页 + 一条把右下角切掉的深色斜带。
+    <!--
+      左上角只有「菜单入口」+（开发版的）dev 徽标，没有品牌标记。
 
-        **这里不带底板**：深色方块贴在浅色主题的标题栏上就是一块黑补丁。去掉底板后
-        黄色在深浅主题下都成立，与应用图标仍一眼是同一个标志。
+      为什么不放 logo：窗口本身已有系统级应用标识（任务栏图标、窗口标题、Dock），
+      标题栏里再画一个 logo 是第三次重复；它还会让菜单按钮看起来像 logo 的附属品。
+      dev 徽标是唯一例外——它区分「开发版 / 安装版」这两个外观完全相同的窗口，
+      那个信息系统里没有。
+    -->
+    <span v-if="devBuild" class="titlebar__dev">dev</span>
 
-        这段 SVG 的坐标必须与 logo.mjs 的 PAGE / STACK / BAND 一致——那边改了几何，
-        这里要同步（脚本只生成 PNG/SVG，组件里这份是手写的）。
-        `scripts/logo-consistency.test.mjs` 会断言两处没有漂。
-      -->
-      <svg
-        class="titlebar__logo"
-        viewBox="0 0 32 32"
-        width="16"
-        height="16"
-        aria-hidden="true"
-        focusable="false"
-      >
-        <rect
-          x="10.4"
-          y="8.2"
-          width="15.4"
-          height="18.6"
-          rx="2.6"
-          class="logo__page"
-          opacity="0.34"
-        />
-        <rect
-          x="8.6"
-          y="6.8"
-          width="15.4"
-          height="18.6"
-          rx="2.6"
-          class="logo__page"
-          opacity="0.62"
-        />
-        <g clip-path="url(#dv-tb-clip)">
-          <rect x="6.8" y="5.4" width="15.4" height="18.6" rx="2.6" class="logo__page" />
-          <g transform="rotate(-34 14.5 14.7)">
-            <rect x="5.1" y="18.2" width="17.6" height="4.4" rx="2.2" class="logo__band" />
-          </g>
-        </g>
-        <clipPath id="dv-tb-clip">
-          <rect x="6.8" y="5.4" width="15.4" height="18.6" rx="2.6" />
-        </clipPath>
-      </svg>
-      <span class="titlebar__name">{{ t('app.name') }}</span>
-      <span v-if="devBuild" class="titlebar__dev">dev</span>
-    </div>
+    <!--
+      菜单入口（仅 Windows/Linux 渲染，macOS 有原生菜单）。
+
+      **用图标而不是文字「文件」**：标题栏右侧整组是图标，左侧放文字按钮会让
+      一条标题栏出现两套视觉语言。汉堡图标是公认的「菜单在这里」信号，缩放
+      窗口时也不占用宽度。
+    -->
+    <button
+      v-if="!IS_MAC"
+      ref="fileButton"
+      v-tooltip="t('titlebar.fileMenu')"
+      class="titlebar__icon titlebar__file no-drag"
+      type="button"
+      aria-haspopup="menu"
+      :aria-expanded="fileMenuOpen"
+      :aria-label="t('titlebar.fileMenu')"
+      @click="emit('fileMenu')"
+    >
+      <Menu :size="15" :stroke-width="1.7" />
+    </button>
 
     <div class="titlebar__spacer" />
 
@@ -219,37 +210,13 @@ onMounted(async () => {
   -webkit-app-region: no-drag;
 }
 
-.titlebar__brand {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  user-select: none;
-}
-
-.titlebar__logo {
-  flex: none;
-  display: block;
-}
-
 /*
- * 标记配色与应用图标一致，但**不跟随主题变量**。
- *
- * 图标是一个品牌物，深浅主题下都应该是同一组颜色——如果纸张改用
- * `--dv-ui-text`，浅色主题里它变成黑纸，品牌就没了。三个色值直接对齐
- * logo.mjs 的 LOGO_COLORS（琥珀纸 / 深斜带）。
+ * 汉堡菜单按钮复用 `.titlebar__icon`（28×28、hover 变 surface-2），
+ * 这里只补「展开时保持点亮」——与右侧面板开关按钮的 is-on 行为一致。
+ * 不另写一套尺寸：标题栏里所有图标按钮必须是同一个规格。
  */
-.logo__page {
-  fill: #eeb254;
-}
-
-.logo__band {
-  fill: #1b1d22;
-}
-
-.titlebar__name {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.2px;
+.titlebar__file[aria-expanded='true'] {
+  background: var(--dv-ui-surface-3);
   color: var(--dv-ui-text);
 }
 
