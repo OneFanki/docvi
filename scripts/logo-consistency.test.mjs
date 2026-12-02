@@ -1,14 +1,15 @@
 /**
  * 平台标识（logo）的一致性守卫。
  *
- * 品牌标在这个仓里有四个落点，历史上反复出现「改一处漏三处」：
+ * 品牌标在这个仓里有三个落点，历史上反复出现「改一处漏三处」：
  *  1. `scripts/lib/logo.mjs` —— 几何与配色的唯一源头；
  *  2. 脚本产出的 `icon.png/.ico/.icns`、`docs/assets/logo.svg`、`renderer/public/favicon.svg`；
- *  3. `TitleBar.vue` 里手写的界面内标记（渲染层不能 import 构建脚本）；
- *  4. `deployer/src/portal.mjs` 的运维页顶栏。
+ *  3. `deployer/src/portal.mjs` 的运维页顶栏。
  *
- * 3 只能手写，所以这里断言它没有漂：坐标必须是 logo.mjs 里的那一组，
- * 配色必须是同一套 (琥珀底 / 石墨纸 / 奶油带)，而不是跟着主题变量走。
+ * 2026-12-02 起**标题栏不再内联品牌标**：窗口本身已有系统级应用标识
+ * （任务栏图标、窗口标题、Dock），标题栏里再画一个是第三次重复，还会让
+ * 菜单按钮看起来像 logo 的附属品。所以这里原本那三条「标题栏 SVG 与
+ * logo.mjs 同源」的断言改为断言相反的事实：标题栏不再出现内联 logo。
  *
  * 用户对这一版的具体要求：**黄色作为主题色 + 扁平化 + 多个文件叠加**。下面
  * 「黄色占主体」那条就是为这句话服务的——深底 + 一小块黄曾经做过一版，被否了。
@@ -17,51 +18,29 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
-import { BAND, FRONT, LOGO_COLORS, LOGO_MARK, LOGO_SVG, PAGE, STACK } from './lib/logo.mjs'
+import { LOGO_COLORS, LOGO_MARK, LOGO_SVG } from './lib/logo.mjs'
 
 const titleBar = readFileSync(
   new URL('../apps/desktop/src/renderer/src/components/TitleBar.vue', import.meta.url),
   'utf8',
 )
 
-/** 从 TitleBar 模板里取内联 svg 片段 */
-const svgBlock = /<svg[\s\S]*?class="titlebar__logo"[\s\S]*?<\/svg>/.exec(titleBar)?.[0] ?? ''
-
-test('标题栏标记与 logo.mjs 共用同一组几何坐标', () => {
-  assert.ok(svgBlock, '找不到标题栏里的 logo svg')
-  for (const page of STACK) {
-    assert.ok(
-      svgBlock.includes(`x="${page.x}"`) && svgBlock.includes(`y="${page.y}"`),
-      `标题栏缺少叠页坐标 x=${page.x} y=${page.y}`,
-    )
-  }
+test('标题栏不再内联品牌标（窗口已有系统级应用标识）', () => {
   assert.ok(
-    svgBlock.includes(`width="${PAGE.w}"`) && svgBlock.includes(`height="${PAGE.h}"`),
-    '标题栏叠页尺寸与 PAGE 不一致',
+    !/class="titlebar__logo"/.test(titleBar),
+    '标题栏不应再画 logo：它重复了任务栏/窗口标题/Dock 里的应用标识',
   )
-  // 中心是 5.4 + 18.6/2 = 14.7，浮点算出来是 14.700000000000001，比对前先取整
-  const cx = Number((FRONT.x + PAGE.w / 2).toFixed(2))
-  const cy = Number((FRONT.y + PAGE.h / 2).toFixed(2))
   assert.ok(
-    svgBlock.includes(`rotate(${BAND.angle} ${cx} ${cy})`),
-    `斜带旋转中心与 logo.mjs 的 FRONT_CENTER 不一致（期望 ${BAND.angle} ${cx} ${cy}）`,
+    !/\.logo__page|\.logo__band/.test(titleBar),
+    '标题栏里不该留下 logo 的配色样式（元素删了样式也要删）',
   )
 })
 
-test('标题栏标记用与图标相同的色值，不跟随主题变量', () => {
-  const styles = titleBar.slice(titleBar.indexOf('<style scoped>'))
-  assert.ok(styles.includes(`fill: ${LOGO_COLORS.page}`), '纸张必须是琥珀色')
-  assert.ok(styles.includes(`fill: ${LOGO_COLORS.band}`), '斜带必须是深色')
+test('标题栏不再显示应用名文字', () => {
   assert.ok(
-    !/\.logo__page[^}]*var\(--dv-ui-/.test(styles) &&
-      !/\.logo__band[^}]*var\(--dv-ui-/.test(styles),
-    '品牌标不能跟着主题变量走——浅色主题下会变味',
+    !/class="titlebar__name"/.test(titleBar),
+    '标题栏不应重复应用名：窗口标题栏本身已经有系统级标识',
   )
-})
-
-test('标题栏标记不带底板（深色方块在浅色主题下像黑补丁）', () => {
-  assert.ok(!svgBlock.includes('logo__plate'), '标题栏不应画底板')
-  assert.ok(!/class="logo__plate"/.test(titleBar), '底板样式与元素都应删除')
 })
 
 test('图标是深底 + 黄色文档，不是黄底深文档', () => {

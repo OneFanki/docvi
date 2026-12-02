@@ -276,7 +276,7 @@ async function main() {
 
   const tools = await client.evaluate(
     `['定位当前文档', '展开所选', '全部收起'].map(label => {
-      const btn = document.querySelector('.tree__tools button[aria-label="' + label + '"]')
+      const btn = document.querySelector('.sidebar__ws-tools button[aria-label="' + label + '"]')
       return { label, present: Boolean(btn), disabled: btn?.disabled ?? null }
     })`,
   )
@@ -293,7 +293,7 @@ async function main() {
 
   // 全部收起：顶层 3 行（甲/乙/新目录），不再有任何带斜杠的深层行
   await client.evaluate(`(() => {
-    document.querySelector('.tree__tools button[aria-label="全部收起"]')?.click()
+    document.querySelector('.sidebar__ws-tools button[aria-label="全部收起"]')?.click()
   })()`)
   const afterCollapse = await until(
     client,
@@ -308,7 +308,7 @@ async function main() {
 
   // 定位当前文档：甲文档行回到可见
   await client.evaluate(`(() => {
-    document.querySelector('.tree__tools button[aria-label="定位当前文档"]')?.click()
+    document.querySelector('.sidebar__ws-tools button[aria-label="定位当前文档"]')?.click()
   })()`)
   const revealed = await until(
     client,
@@ -411,7 +411,7 @@ async function main() {
 
   // 全部收起后，Ctrl 点选新目录（顶层行），点「展开所选」→ 里面的乙文档出现
   await client.evaluate(`(() => {
-    document.querySelector('.tree__tools button[aria-label="全部收起"]')?.click()
+    document.querySelector('.sidebar__ws-tools button[aria-label="全部收起"]')?.click()
   })()`)
   await sleep(600)
   await client.evaluate(`(() => {
@@ -420,7 +420,7 @@ async function main() {
   })()`)
   await sleep(400)
   await client.evaluate(`(() => {
-    document.querySelector('.tree__tools button[aria-label="展开所选"]')?.click()
+    document.querySelector('.sidebar__ws-tools button[aria-label="展开所选"]')?.click()
   })()`)
   const expandedBack = await until(client, TREE_PATHS, paths =>
     (paths ?? []).some(p => p === `${NEW_DIR_NAME}/乙文档.md`),
@@ -445,7 +445,7 @@ async function main() {
   })()`)
   await sleep(400)
   await client.evaluate(`(() => {
-    document.querySelector('.tree__tools button[aria-label="全部收起"]')?.click()
+    document.querySelector('.sidebar__ws-tools button[aria-label="全部收起"]')?.click()
   })()`)
   await sleep(600)
 
@@ -485,11 +485,11 @@ async function main() {
 
   // 全部收起（乙重新藏进新目录），再展开所选：选区应已是乙，铺开它所在分支
   await client.evaluate(`(() => {
-    document.querySelector('.tree__tools button[aria-label="全部收起"]')?.click()
+    document.querySelector('.sidebar__ws-tools button[aria-label="全部收起"]')?.click()
   })()`)
   await sleep(600)
   await client.evaluate(`(() => {
-    document.querySelector('.tree__tools button[aria-label="展开所选"]')?.click()
+    document.querySelector('.sidebar__ws-tools button[aria-label="展开所选"]')?.click()
   })()`)
   const revealedAgain = await until(client, TREE_PATHS, paths =>
     (paths ?? []).some(p => p === `${NEW_DIR_NAME}/乙文档.md`),

@@ -22,10 +22,11 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { requireElectronBinary } from './lib/electron-bin.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const APP_DIR = join(ROOT, 'apps/desktop')
-const ELECTRON = join(ROOT, 'apps/desktop/node_modules/electron/dist/electron.exe')
+const ELECTRON = requireElectronBinary('verify-app')
 const wait = ms => new Promise(r => setTimeout(r, ms))
 
 function freePort() {
@@ -116,14 +117,61 @@ try {
   const send = (method, params = {}) =>
     new Promise((ok, fail) => {
       const n = ++id
+      // 计时器必须清掉：send 是热路径（每个断言好几次），不清的话整轮下来会
+      // 挂几十个 30s 定时器，把 Node 的退出拖到最后一颗触发为止。
+      const timer = setTimeout(() => {
+        pending.delete(n)
+        fail(new Error('timeout ' + method))
+      }, 30000)
+      pending.set(n, m => {
+        clearTimeout(timer)
+        if (m.error) fail(new Error(m.error.message))
+        else ok(m.result)
+      })
       socket.send(JSON.stringify({ id: n, method, params }))
-      pending.set(n, m => (m.error ? fail(new Error(m.error.message)) : ok(m.result)))
-      setTimeout(() => fail(new Error('timeout ' + method)), 30000)
     })
   await send('Runtime.enable')
   const ev = async expr =>
     (await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }))
       ?.result?.value
+
+  /**
+   * 等页面上下文稳定，再开始求值。
+   *
+   * 调试端口一开就 `/json/list` 到页面，不代表 DOM 侧已经可用：窗口是从
+   * `about:blank` 导航到 `index.html` 的，连上时如果导航还没 commit，
+   * `Runtime.evaluate` 会抛 "Execution context was destroyed"——实测在全量
+   * 门禁里偶发（这一步 1.5s 就失败，单独跑却正常，因为机器负载不同、窗口起得
+   * 快慢不同）。这不是断言失败，是探针自己撞上了导航。
+   *
+   * 用一个无副作用的探针重试：上下文销毁就等一下再来，直到页面加载完且 Vue
+   * 已挂载。**不能**把重试做进 send 里——那里的表达式可能有副作用（点击、
+   * 开关切换），重放一次就变成「操作了两次」。
+   */
+  let contextReady = false
+  for (let i = 0; i < 200; i += 1) {
+    try {
+      const state = await send('Runtime.evaluate', {
+        expression:
+          "document.readyState + '|' + Boolean(document.querySelector('#app')?.__vue_app__)",
+        returnByValue: true,
+      })
+      if (String(state?.result?.value) === 'complete|true') {
+        contextReady = true
+        break
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/context was destroyed|cannot find context|inspected target navigated/i.test(message)) {
+        throw error
+      }
+    }
+    await wait(150)
+  }
+  // 超时不能静默继续：否则后面每个断言都会报「拿不到 store」这种次要症状，
+  // 真正的「页面根本没起来」被埋在几十行无关失败里。
+  if (!contextReady)
+    throw new Error('页面 30 秒内没有挂载完成（readyState / #app.__vue_app__ 未就绪）')
 
   const report = {}
 
@@ -172,15 +220,15 @@ try {
     if (!opened) return { error: '左栏没有工作区切换器' }
     await wait(400)
     /*
-     * 弹窗里的工作区行：按名字匹配 `.wsrow__name`。
+     * 弹窗里的工作区行：按名字匹配 `.wscard__name`。
      *
      * 不能拿整行文字比——行里还有 root 路径；也不能按 `.menu__item` 找，
      * 那套是旧下拉框的选择器（改成居中弹窗后已经不存）。
      */
     const picked = await ev(`(async () => {
-      const rows = [...document.querySelectorAll('.wsrow')]
-      const hit = rows.find(el => (el.querySelector('.wsrow__name')?.textContent || '').trim() === ${JSON.stringify(name)})
-      if (!hit) return { error: '弹窗里没有 ' + ${JSON.stringify(name)}, rows: rows.map(el => (el.querySelector('.wsrow__name')?.textContent || '').trim()) }
+      const rows = [...document.querySelectorAll('.wscard__pick')]
+      const hit = rows.find(el => (el.querySelector('.wscard__name')?.textContent || '').trim() === ${JSON.stringify(name)})
+      if (!hit) return { error: '弹窗里没有 ' + ${JSON.stringify(name)}, rows: rows.map(el => (el.querySelector('.wscard__name')?.textContent || '').trim()) }
       hit.click()
       await new Promise(r => setTimeout(r, 900))
       return { ok: true, dialogClosed: !document.querySelector('.wsdialog') }
@@ -360,9 +408,17 @@ try {
           .map(el => (el.querySelector('.tab__doc')?.textContent || '').trim()),
       }
     }
+    // 观测这次切标签过程中骨架有没有出现（门控生效的判据）
+    let sawSkeleton = false
+    const host = document.querySelector('.reader-host') ?? document.body
+    const obs = new MutationObserver(() => {
+      if (document.querySelector('.reader__skeleton')) sawSkeleton = true
+    })
+    obs.observe(host, { childList: true, subtree: true })
     backTab.click()
     // 渲染 + 高亮/mermaid pass 之后再读
     await new Promise(r => setTimeout(r, 1400))
+    obs.disconnect()
     const sc2 = document.querySelector('.reader')
     const after = sc2 ? Math.round(sc2.scrollTop) : -1
     return {
@@ -371,6 +427,10 @@ try {
       maxScroll: Math.round(maxScroll),
       recordedBefore,
       restored: after > before * 0.6,
+      sawSkeleton,
+      // 最终状态：正文必须已揭开、骨架必须已摘掉
+      revealedFinal: Boolean(document.querySelector('.reader__page.is-revealed')),
+      skeletonGone: !document.querySelector('.reader__skeleton'),
     }
   })()`)
 
@@ -652,6 +712,15 @@ try {
     before: scroll.before,
     after: scroll.after,
   })
+  expect(scroll.sawSkeleton, '切标签时应先显示骨架，而不是直接露出未定位的正文', {
+    sawSkeleton: scroll.sawSkeleton,
+  })
+  expect(scroll.revealedFinal, '定位完成后正文必须处于已揭开状态（否则内容永远看不见）', {
+    revealedFinal: scroll.revealedFinal,
+  })
+  expect(scroll.skeletonGone, '淡出结束后骨架必须从 DOM 摘掉（否则会挡住正文）', {
+    skeletonGone: scroll.skeletonGone,
+  })
 
   const edit = report.edit ?? {}
   expect(!edit.error, '编辑探针应能跑通', edit.error ?? edit.buttons)
@@ -701,6 +770,18 @@ try {
   }
   child?.kill()
   await wait(600)
-  rmSync(root, { recursive: true, force: true, maxRetries: 5 })
-  rmSync(dataDir, { recursive: true, force: true, maxRetries: 5 })
+  /*
+   * 清理失败不能改变测试结论。
+   *
+   * Windows 上 Electron 退出后文件句柄可能还占着一两帧（杀进程是异步的），
+   * `force: true` 只管「不存在」，管不了 EPERM。曾经因此让一个**断言全过**的
+   * 回归脚本以非零退出码收场，看起来像测试失败——诊断信息被一行 EPERM 盖掉。
+   */
+  for (const dir of [root, dataDir]) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+    } catch {
+      // 临时目录留给系统清理：不影响本次结论
+    }
+  }
 }

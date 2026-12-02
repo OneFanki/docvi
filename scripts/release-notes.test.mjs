@@ -100,6 +100,11 @@ test('仓库真实的 CHANGELOG.md 能抽出当前版本', async () => {
   assert.match(notes, /### English/, '应有英文说明')
 
   // CLI 入口本身也要能跑通（工作流调的就是它）
+  //
+  // ⚠️ 这条断言曾经**在 bug 存在期间一直是绿的**：它用 `import.meta.url` 拼出
+  // 脚本路径再启动子进程，两条路径同源，永远相等——而真实故障恰恰是「调用方
+  // 用另一条路径（junction / 盘符不同）启动脚本，直执行判断为假、静默零输出」。
+  // 真正覆盖那条路径的是 `is-main.test.mjs` 里经由链接调用的子进程用例。
   const stdout = execFileSync(
     process.execPath,
     [join(root, 'scripts', 'release-notes.mjs'), version, '-'],

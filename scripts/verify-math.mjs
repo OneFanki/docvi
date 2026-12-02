@@ -10,10 +10,11 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { requireElectronBinary } from './lib/electron-bin.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const APP_DIR = join(ROOT, 'apps/desktop')
-const ELECTRON = join(ROOT, 'apps/desktop/node_modules/electron/dist/electron.exe')
+const ELECTRON = requireElectronBinary('verify-math')
 const wait = ms => new Promise(r => setTimeout(r, ms))
 
 function freePort() {
@@ -127,22 +128,52 @@ try {
     if (!pinia) return { error: '取不到 pinia' }
     const store = pinia._s.get('app')
     const entry = await store.addWorkspaceAt(${JSON.stringify(ws)})
-    return { ok: Boolean(entry), name: entry?.name }
+    // 失败时把 store 的错误一起带回来：只报「树里没有这篇」会盖掉真实原因
+    return { ok: Boolean(entry), name: entry?.name, storeError: store.error ?? null }
   })()`)
+  if (!report.setup?.ok) {
+    console.error('[verify:math] 工作区没建起来：', JSON.stringify(report.setup))
+  }
 
   // 打开文档：点树里的「公式」行
   report.open = await ev(`(async () => {
-    for (let i = 0; i < 60; i += 1) {
+    // 等树铺满。目录扫描自 2026-11-25 起走异步 IO（主进程不再被同步遍历堵死），
+    // 于是「工作区建好」与「树渲染出来」之间多了一次 event loop 往返；
+    // 直接轮询 DOM 行即可，不必猜固定时长。
+    for (let i = 0; i < 100; i += 1) {
       const row = [...document.querySelectorAll('[data-tree-path]')]
         .find(el => (el.textContent || '').includes('公式'))
       if (row) {
         row.click()
         await new Promise(r => setTimeout(r, 2500))
-        return { ok: true }
+        return { ok: true, waitedMs: i * 150 }
       }
-      await new Promise(r => setTimeout(r, 200))
+      await new Promise(r => setTimeout(r, 150))
     }
-    return { error: '树里没有公式这篇' }
+    return {
+      error: '树里没有公式这篇',
+      rows: [...document.querySelectorAll('[data-tree-path]')].map(el => (el.textContent || '').trim()),
+      /*
+       * 只报「树里没有」等于把真实原因藏起来：这里要把「树属于谁、左侧在渲染什么」
+       * 一并带回来。三种状态的区别只有这几个字段能看出来：
+       *  - treeWorkspaceId ≠ activeWorkspaceId → 还在加载，左栏是骨架；
+       *  - 两者相等但 tree 为空 → 扫到了空树（内容根或 exclude 配置有问题）；
+       *  - 两者相等、tree 有值却没有行 → 渲染层的问题（折叠 / 过滤）。
+       */
+      state: (() => {
+        const app = document.querySelector('#app')?.__vue_app__
+        const store = app?.config?.globalProperties?.$pinia?._s?.get('app')
+        return {
+          active: store?.activeWorkspaceId ?? null,
+          treeOf: store?.treeWorkspaceId ?? null,
+          treeNodes: store?.tree?.length ?? null,
+          treeLoading: store?.treeLoading ?? null,
+          storeError: store?.error ?? null,
+          skeleton: Boolean(document.querySelector('.tree__skeleton')),
+          sidebarText: (document.querySelector('.sidebar')?.textContent || '').slice(0, 200),
+        }
+      })(),
+    }
   })()`)
 
   /*

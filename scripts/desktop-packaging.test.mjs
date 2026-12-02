@@ -319,9 +319,10 @@ test('CHANGELOG 与当前版本、latest.json 三者对齐', () => {
     `CHANGELOG.md 缺少 ${version} 小节——发版会被工作流拒绝`,
   )
   assert.match(changelog, /^## \[未发布\]$/m, 'CHANGELOG 应保留「未发布」占位小节')
-  // latest.json 的 notes 是应用内更新提示显示的那一行，空着等于用户看不到任何说明
+  // latest.json 是发布通道，预发布也照常指向它（理由见 open-source-meta.test.mjs）
   const manifest = readJSON('latest.json')
   assert.equal(manifest.version, version, 'latest.json 版本必须与 package.json 一致')
+  // latest.json 的 notes 是应用内更新提示显示的那一行，空着等于用户看不到任何说明
   assert.ok(
     typeof manifest.notes === 'string' && manifest.notes.trim().length >= 20,
     'latest.json 的 notes 不能为空（应用内更新提示直接显示它）',

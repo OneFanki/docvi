@@ -133,6 +133,14 @@ test('三处版本号必须一致（根 / 桌面包 / 更新清单）', () => {
    * 根 package.json。三处不同步的后果很隐蔽：CI 认为该发 v0.2.0，实际产出的
    * 安装包叫 docvi-0.1.0-setup.exe——用户下载到文件名与版本号对不上的包，
    * 而构建全程没有任何报错（实测踩到过）。
+   *
+   * 预发布同样必须三处一致：`latest.json` 是**发布通道**，客户端只认它，
+   * GitHub 上的 Pre-release 标记只影响 GitHub 自己的展示（不出现在
+   * releases/latest、不默认列进版本列表）。既然要推测试版给用户，清单就得
+   * 指向它；写成旧版本等于「发了但没人收得到」。
+   *
+   * 用户被告知这是预览版的途径是**版本号本身**（`-pre.1` 会一路显示在关于页
+   * 与更新弹窗里），不是把清单扣在稳定版上。
    */
   const rootVersion = readJson('package.json').version
   const desktopVersion = readJson('apps', 'desktop', 'package.json').version
@@ -179,4 +187,79 @@ test('CI 打包入口带 --publish never，禁止 electron-builder 隐式发布'
   assert.ok(ci, '必须提供 docvi:dist:ci 这个 CI 专用打包入口')
   assert.match(ci, /--publish never/, 'docvi:dist:ci 必须显式带 --publish never')
   assert.match(ci, /electron-builder/, 'docvi:dist:ci 必须仍然调用 electron-builder')
+})
+
+test('发版工作流按 semver 自动标记预发布，不靠人工开关', () => {
+  /*
+   * 预发布版本（`1.0.0-pre.1`、`2.0.0-rc.1`）要发成 GitHub 的 prerelease：
+   * 这样它不会出现在 releases/latest、不会被 GitHub 默认列在版本列表里，
+   * 访客与用户一眼能看出这是测试版。
+   *
+   * 注意它**不负责**「要不要推给用户」——那由 latest.json 决定，客户端只认
+   * 清单。两者是两件事，混在一起会得出「标了预发布就不会推」的错误结论。
+   *
+   * 判据放在版本号本身：**带 `-` 就是预发布**。不另设 workflow 输入开关，
+   * 因为人工开关与版本号必然会漂（版本写着 -pre、Release 标成正式）。
+   */
+  const workflow = read('.github', 'workflows', 'release.yml')
+
+  // version job 必须产出 prerelease 这个 output，且由版本号里的 `-` 判定
+  assert.match(
+    workflow,
+    /prerelease:\s*\$\{\{\s*steps\.decide\.outputs\.prerelease\s*\}\}/,
+    'version job 必须声明 prerelease output',
+  )
+  assert.match(
+    workflow,
+    /echo "prerelease=\$\{prerelease\}" >> "\$GITHUB_OUTPUT"/,
+    'version job 必须把判定的 prerelease 写进 GITHUB_OUTPUT',
+  )
+  assert.match(
+    workflow,
+    /"\$\{version\}" == \*-\*/,
+    'prerelease 判据必须是「版本号含 `-`」（semver 的预发布语法）',
+  )
+
+  // publish job 必须把标记传给 gh release，且 create / edit 两条路径都带
+  assert.match(
+    workflow,
+    /PRERELEASE:\s*\$\{\{\s*needs\.version\.outputs\.prerelease\s*\}\}/,
+    'publish job 必须从 version job 取 prerelease',
+  )
+  const createBlock =
+    /gh release create[\s\S]*?--notes-file release-notes\.md[^\n]*/.exec(workflow)?.[0] ?? ''
+  assert.match(createBlock, /pre_flag/, 'gh release create 必须带上预发布标记')
+  const editBlock =
+    /gh release edit[\s\S]*?--notes-file release-notes\.md[^\n]*/.exec(workflow)?.[0] ?? ''
+  assert.match(editBlock, /pre_flag/, 'gh release edit（补资产路径）同样必须带预发布标记')
+})
+
+test('预发布期的下载入口指向具体 tag，不是会跳过预发布的 releases/latest', () => {
+  /*
+   * GitHub 的 `/releases/latest` 只解析到最近的**非**预发布版本。预发布期间
+   * 页面/清单里如果还用它，点击会落到上一个正式版——用户看到的版本号和实际
+   * 下到的包不是一个。
+   */
+  const manifest = readJson('latest.json')
+  const version = readJson('package.json').version
+  if (version.includes('-')) {
+    assert.ok(
+      String(manifest.downloadUrl).includes(`/releases/tag/v${version}`),
+      `预发布期的 downloadUrl 必须指向 /releases/tag/v${version}，实际是 ${manifest.downloadUrl}`,
+    )
+    assert.ok(
+      !String(manifest.downloadUrl).endsWith('/releases/latest'),
+      'releases/latest 会跳过预发布，预发布期不能用',
+    )
+  }
+  // 介绍页不得再写死 releases/latest：它由 latest.json 注入
+  const sitePage = read('site', 'index.html')
+  assert.ok(
+    !sitePage.includes('github.com/OneFanki/docvi/releases/latest'),
+    '介绍页的下载链接必须走 __DOWNLOAD_URL__ 占位符，不能写死 releases/latest',
+  )
+  assert.ok(
+    sitePage.includes('__DOWNLOAD_URL__'),
+    '介绍页必须有 __DOWNLOAD_URL__ 占位符供构建脚本注入',
+  )
 })

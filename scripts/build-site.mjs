@@ -57,12 +57,16 @@ function main() {
   const logo = join(ROOT, 'docs/assets/logo.svg')
   if (existsSync(logo)) cpSync(logo, join(OUT, 'assets/favicon.svg'))
 
-  // 3) 版本号：替换占位符，避免页面上写着过期的版本
-  const version = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version
-  const html = readFileSync(join(SITE, 'index.html'), 'utf8').replaceAll(
-    '__VERSION__',
-    `v${version}`,
-  )
+  // 3) 版本号与下载地址：两个占位符都从 latest.json 注入
+  //
+  // 页面上的「下载最新版」以前写死 `releases/latest`——它**不含预发布**，发
+  // 1.0.0-pre.1 时会把访客带到上一个正式版，而页面标题写着 v1.0.0-pre.1，
+  // 典型的「标的和给的不是一个东西」。现在版本号与下载地址同源于 latest.json
+  // （发布通道），发什么版就指向哪个 tag 的 Release 页。
+  const manifest = JSON.parse(readFileSync(join(ROOT, 'latest.json'), 'utf8'))
+  const html = readFileSync(join(SITE, 'index.html'), 'utf8')
+    .replaceAll('__VERSION__', `v${manifest.version}`)
+    .replaceAll('__DOWNLOAD_URL__', manifest.downloadUrl)
   writeFileSync(join(OUT, 'index.html'), html, 'utf8')
 
   // 4) 校验页面里引用的图都在——组装这一层就是最后一道，别把 404 发上线
@@ -77,7 +81,7 @@ function main() {
 
   console.log(`[site] 组装完成 → ${OUT}`)
   console.log(
-    `[site] 截图 ${shotCount} 张 · 版本 v${version} · 引用资源 ${referenced.length} 项全部存在`,
+    `[site] 截图 ${shotCount} 张 · 版本 v${manifest.version} · 引用资源 ${referenced.length} 项全部存在`,
   )
 }
 

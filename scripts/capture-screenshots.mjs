@@ -358,10 +358,10 @@ async function capture(shot) {
       if (current !== ${JSON.stringify(DEMO_WORKSPACE)}) {
         btn.click()
         await new Promise(r => setTimeout(r, 500))
-        // 弹窗里的工作区行：按 .wsrow__name 匹配（整行还含 root 路径）
-        const rows = [...document.querySelectorAll('.wsrow')]
-        const hit = rows.find(el => (el.querySelector('.wsrow__name')?.textContent ?? '').trim() === ${JSON.stringify(DEMO_WORKSPACE)})
-        if (!hit) return { error: '工作区弹窗里没有演示工作区', current, rows: rows.map(el => (el.querySelector('.wsrow__name')?.textContent ?? '').trim()) }
+        // 弹窗里的工作区行：按 .wscard__name 匹配（整行还含 root 路径）
+        const rows = [...document.querySelectorAll('.wscard__pick')]
+        const hit = rows.find(el => (el.querySelector('.wscard__name')?.textContent ?? '').trim() === ${JSON.stringify(DEMO_WORKSPACE)})
+        if (!hit) return { error: '工作区弹窗里没有演示工作区', current, rows: rows.map(el => (el.querySelector('.wscard__name')?.textContent ?? '').trim()) }
         hit.click()
       }
       return { ok: true, current }

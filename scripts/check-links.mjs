@@ -8,8 +8,8 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, posix } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { loadDocsConfig } from './docs-config.mjs'
+import { isInvokedDirectly } from './lib/is-main.mjs'
 import { createExcludeMatcher } from './scan-docs.mjs'
 
 const BUILTIN_EXCLUDED = new Set([
@@ -150,4 +150,4 @@ function main() {
   if (flags.includes('--strict') && missing.length) process.exit(1)
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()
+if (isInvokedDirectly(import.meta.url)) main()

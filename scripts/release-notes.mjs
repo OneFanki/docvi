@@ -14,6 +14,7 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isInvokedDirectly } from './lib/is-main.mjs'
 
 /** 正则元字符转义：版本号里的 `.` 必须按字面量匹配 */
 function escapeRegExp(value) {
@@ -49,9 +50,12 @@ export function extractReleaseNotes(markdown, version) {
   return body.length > 0 ? body : undefined
 }
 
-/** 是否被直接执行（被 import 时不应该跑 CLI 逻辑） */
-const invokedDirectly =
-  process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+/**
+ * 是否被直接执行（被 import 时不应该跑 CLI 逻辑）。
+ * 判断本身在 `lib/is-main.mjs`——junction 下盘符不一致会让朴素比较静默失效，
+ * 这个坑三个脚本共用，只留一份实现与说明。
+ */
+const invokedDirectly = isInvokedDirectly(import.meta.url)
 
 if (invokedDirectly) {
   const [, , version, outArg] = process.argv

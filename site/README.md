@@ -19,12 +19,15 @@ npx serve site-build                 # 或任意静态服务器
 私有仓库 + 免费套餐不支持 Pages；未启用时工作流只会组装页面并留下一条提示，
 不会失败——这样平时 push 不会出现误导性的红叉。
 
-`.github/workflows/pages.yml` 在 `site/`、`docs/screenshots/` 或 `docs/assets/` 变更时
-自动部署。它做三件事：
+`.github/workflows/pages.yml` 在 `site/`、`docs/screenshots/`、`docs/assets/`、`latest.json`
+或 `package.json` 变更时自动部署。它做三件事：
 
 1. 把 `docs/screenshots/*.png` 拷到 `site/screenshots/`；
 2. 把 `docs/assets/logo.svg` 拷成 `site/assets/favicon.svg`；
-3. 把 `index.html` 里的 `__VERSION__` 替换成根 `package.json` 的版本号。
+3. 把 `index.html` 里的 `__VERSION__` 与 `__DOWNLOAD_URL__` 换成 `latest.json`
+   的 `version` 与 `downloadUrl`——两处同源，页面写什么版本、点下去就下什么版本。
+   写死 `releases/latest` 会在预发布期把人带到上一个正式版（GitHub 的该地址
+   跳过预发布）。
 
 ## 为什么截图不放两份
 

@@ -23,9 +23,9 @@
  *    不会因为机器写回而变红。
  */
 import { readFileSync, writeFileSync } from 'node:fs'
-import { pathToFileURL } from 'node:url'
 
 import { githubRepoOf } from '../apps/desktop/src/main/plugin-artifact.ts'
+import { isInvokedDirectly } from './lib/is-main.mjs'
 
 /** 一次 GraphQL 查询最多带多少个仓库别名（GitHub 对批量大小的实际约束） */
 const BATCH_SIZE = 100
@@ -170,7 +170,7 @@ async function main() {
   console.log(`[market-refresh] 已更新 ${changed} 个条目的仓库信息 → ${CATALOG_PATH}`)
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
+const isMain = isInvokedDirectly(import.meta.url)
 if (isMain) {
   main().catch(error => {
     console.error('[market-refresh] 失败：', error.message)

@@ -21,7 +21,7 @@ const {
   parentDirOf,
   rangeSelection,
 } = await import('../apps/desktop/src/renderer/src/lib/tree-selection.ts')
-const { scanTree } = await import('../apps/desktop/src/main/content.ts')
+const { scanTree, collectSearchCorpus } = await import('../apps/desktop/src/main/content.ts')
 
 /* ---------- 路径算术 ---------- */
 
@@ -119,7 +119,7 @@ test('collectExpandPaths：多项选择合并去重', () => {
 
 /* ---------- scanTree 空目录口径 ---------- */
 
-test('scanTree：空目录保留为 children:[]，点开头目录与非 md 文件仍排除', () => {
+test('scanTree：空目录保留为 children:[]，点开头目录与非 md 文件仍排除', async () => {
   const root = mkdtempSync(join(tmpdir(), 'docvi-tree-empty-'))
   try {
     mkdirSync(join(root, 'fresh-empty-dir'))
@@ -128,7 +128,7 @@ test('scanTree：空目录保留为 children:[]，点开头目录与非 md 文�
     mkdirSync(join(root, '.hidden-dir'))
     writeFileSync(join(root, 'scratch.txt'), 'not markdown')
 
-    const tree = scanTree(root)
+    const tree = await scanTree(root)
     const names = tree.map(item => item.name)
     assert.ok(names.includes('fresh-empty-dir'), '新建的空目录必须出现在树里')
     assert.ok(!names.includes('.hidden-dir'), '点开头目录仍然排除')
@@ -142,14 +142,14 @@ test('scanTree：空目录保留为 children:[]，点开头目录与非 md 文�
   }
 })
 
-test('scanTree：深层空目录与含文档目录并存，结构完整', () => {
+test('scanTree：深层空目录与含文档目录并存，结构完整', async () => {
   const root = mkdtempSync(join(tmpdir(), 'docvi-tree-nested-'))
   try {
     mkdirSync(join(root, 'a/b/c'), { recursive: true })
     writeFileSync(join(root, 'a/b/c/leaf.md'), '# 叶子\n')
     mkdirSync(join(root, 'a/empty-branch'))
 
-    const tree = scanTree(root)
+    const tree = await scanTree(root)
     const a = tree.find(item => item.name === 'a')
     assert.ok(a, '顶层目录在')
     const names = (a.children ?? []).map(item => item.name)
@@ -168,13 +168,13 @@ test('scanTree：深层空目录与含文档目录并存，结构完整', () => 
 
 /* ---------- 排序方式 ---------- */
 
-test('scanTree：manual 模式按名称自然序（缺省），与改造前一致', () => {
+test('scanTree：manual 模式按名称自然序（缺省），与改造前一致', async () => {
   const root = mkdtempSync(join(tmpdir(), 'docvi-sort-manual-'))
   try {
     writeFileSync(join(root, 'b.md'), '# B\n', 'utf8')
     writeFileSync(join(root, 'a.md'), '# A\n', 'utf8')
     writeFileSync(join(root, 'c.md'), '# C\n', 'utf8')
-    const names = scanTree(root).map(node => node.name)
+    const names = (await scanTree(root)).map(node => node.name)
     assert.deepEqual(names, ['a', 'b', 'c'])
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -194,7 +194,7 @@ test('scanTree：mtime 模式按修改时间倒序，最新改的排最上面', 
     writeFileSync(join(root, 'c.md'), '# C\n', 'utf8')
     utimesSync(join(root, 'c.md'), now - 1000, now - 1000)
 
-    const names = scanTree(root, 'mtime').map(node => node.name)
+    const names = (await scanTree(root, 'mtime')).map(node => node.name)
     assert.deepEqual(names, ['c', 'b', 'a'], '最新的在最上面')
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -211,7 +211,7 @@ test('scanTree：mtime 模式下目录仍在文件之前（两类不混排）', 
     writeFileSync(join(root, 'a.md'), '# A\n', 'utf8')
     utimesSync(join(root, 'a.md'), now - 1000, now - 1000)
 
-    const types = scanTree(root, 'mtime').map(node => node.type)
+    const types = (await scanTree(root, 'mtime')).map(node => node.type)
     assert.deepEqual(types, ['dir', 'doc'], '目录始终在文件前，各自内部再按 mtime')
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -227,10 +227,70 @@ test('scanTree：mtime 相同回落到名称序（顺序稳定，重扫不抖）
       writeFileSync(join(root, name), `# ${name}\n`, 'utf8')
       utimesSync(join(root, name), stamp, stamp)
     }
-    const first = scanTree(root, 'mtime').map(n => n.name)
-    const second = scanTree(root, 'mtime').map(n => n.name)
+    const first = (await scanTree(root, 'mtime')).map(n => n.name)
+    const second = (await scanTree(root, 'mtime')).map(n => n.name)
     assert.deepEqual(first, ['a', 'b', 'c'], '同 mtime 按名称')
     assert.deepEqual(second, first, '两次扫描结果一致')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+/* ---------- docs.config.yaml 的 exclude ---------- */
+
+test('scanTree：exclude 里的目录整枝不进树（构建产物不拖累扫描）', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'docvi-exclude-dir-'))
+  try {
+    writeFileSync(
+      join(root, 'docs.config.yaml'),
+      ['sidebar:', '  - text: 文档', '    path: 文档', 'exclude:', '  - repo/', '  - 草稿/'].join(
+        '\n',
+      ),
+      'utf8',
+    )
+    mkdirSync(join(root, '文档'))
+    writeFileSync(join(root, '文档', 'note.md'), '# 笔记\n')
+    // 被排除的目录里塞个真文档：它不该出现在树里
+    mkdirSync(join(root, 'repo/target/debug'), { recursive: true })
+    writeFileSync(join(root, 'repo/target/debug/x.md'), '# 构建产物里的 md\n')
+    mkdirSync(join(root, '草稿'))
+    writeFileSync(join(root, '草稿', 'wip.md'), '# 草稿\n')
+
+    const tree = await scanTree(root)
+    const names = tree.map(item => item.name)
+    assert.deepEqual(names, ['文档'], '只有 sidebar 声明的目录进树')
+    assert.ok(!names.includes('repo'), 'exclude 的目录不进树')
+    assert.ok(!names.includes('草稿'), 'exclude 的目录不进树（中文路径同样生效）')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('scanTree：exclude 能精确排除单个文件，同目录其它文档不受影响', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'docvi-exclude-file-'))
+  try {
+    writeFileSync(join(root, 'docs.config.yaml'), ['exclude:', '  - AGENTS.md'].join('\n'), 'utf8')
+    writeFileSync(join(root, 'AGENTS.md'), '# 内部规范\n', 'utf8')
+    writeFileSync(join(root, 'README.md'), '# 说明\n', 'utf8')
+
+    const names = (await scanTree(root)).map(item => item.name)
+    assert.ok(!names.includes('AGENTS'), 'exclude 里的文件不进树')
+    assert.ok(names.includes('README'), '同目录的其它文档照常进树')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('collectSearchCorpus：树里被排除的内容也搜不到', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'docvi-exclude-corpus-'))
+  try {
+    writeFileSync(join(root, 'docs.config.yaml'), ['exclude:', '  - repo/'].join('\n'), 'utf8')
+    writeFileSync(join(root, 'keep.md'), '# 保留\n', 'utf8')
+    mkdirSync(join(root, 'repo'))
+    writeFileSync(join(root, 'repo', 'hidden.md'), '# 不该被搜到\n', 'utf8')
+
+    const paths = (await collectSearchCorpus(root)).docs.map(doc => doc.path)
+    assert.deepEqual(paths, ['keep.md'], 'exclude 的目录不进检索语料')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

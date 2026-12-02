@@ -31,6 +31,7 @@ jobs:
     outputs:
       release: ${{ steps.decide.outputs.release }}
       tag: ${{ steps.decide.outputs.tag }}
+      prerelease: ${{ steps.decide.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,6 +42,21 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           tag="v${version}"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          # 预发布版本（1.0.0-pre.1 / 1.0.0-beta.2 / 2.0.0-rc.1）由**semver 本身**判定，
+          # 不另设开关。理由：一旦「是不是预发布」由人工开关决定，就必然出现
+          # 「版本号写着 -pre 但 Release 标成正式版」这种不一致。
+          # semver 规定：主版本号.次版本号.修订号之后带 `-` 就是预发布。
+          #
+          # ⚠️ 别把 `--prerelease` 理解成「不推给用户」：它只影响 GitHub 自己的
+          # 展示（不进 releases/latest、不默认列出）。应用内更新完全由 latest.json
+          # 决定，清单指向哪个版本就推哪个——要推测试版就改清单，与这个标记无关。
+          if [[ "${version}" == *-* ]]; then
+            prerelease=true
+          else
+            prerelease=false
+          fi
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          echo "版本 ${version}｜tag ${tag}｜预发布 ${prerelease}"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             # 推 tag 时必须与 package.json 一致，否则会发出一个版本号对不上的包
             if [[ "${GITHUB_REF_NAME}" != "${tag}" ]]; then
@@ -152,6 +168,8 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TAG: ${{ needs.version.outputs.tag }}
+      # 由 version job 按 semver 判定（版本号带 `-` 即预发布），不在这里重新推断
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -174,14 +192,23 @@ jobs:
       - name: 发布 GitHub Release
         shell: bash
         run: |
+          # `--prerelease` 只影响 GitHub 的展示：不进 releases/latest、默认不列出。
+          # 应用内更新不看这个标记，它只认 latest.json 里的 version——所以要推
+          # 测试版给用户，改清单就够了，这里照样标预发布。
+          pre_flag=()
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            pre_flag=(--prerelease)
+            echo "本次是预发布：${TAG}"
+          fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # 已有该 tag（重跑 / 补资产场景）：替换资产，并刷新正文，
             # 这样事后修订过的更新日志也能补到已发布的 Release 上
             gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --notes-file release-notes.md "${pre_flag[@]}"
           else
             gh release create "$TAG" dist/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "docvi ${TAG}" \
-              --notes-file release-notes.md
+              --notes-file release-notes.md "${pre_flag[@]}"
           fi

@@ -40,14 +40,39 @@ test('数组顺序不可信：按版本号数值排序，不是按传入顺序',
   )
 })
 
-test('跳过预发布与草稿', () => {
+test('默认跳过预发布与草稿', () => {
   const releases = [rel('1.0.0', { prerelease: true }), rel('0.9.0', { draft: true }), rel('0.8.0')]
   const { sections } = selectUpdateRange('0.7.0', releases, compareVersions)
   assert.deepEqual(
     sections.map(item => item.version),
     ['0.8.0'],
-    '预发布与草稿都不该出现在「你会得到什么」里',
+    '没人点名时，预发布与草稿都不该出现在「你会得到什么」里',
   )
+})
+
+test('清单点名的预发布照列：否则弹窗说有更新、却列不出版本', () => {
+  /*
+   * 发布通道由 latest.json 决定，GitHub 上的 Pre-release 标记只是它自己的
+   * 展示。清单说「现在推 1.0.0-pre.1」时，那一版必须能出现在逐版说明里，
+   * 否则用户看到「有新版本」却读到一段空内容。
+   */
+  const releases = [
+    rel('1.0.0-pre.1', { prerelease: true }),
+    rel('1.0.0-pre.0', { prerelease: true }),
+    rel('0.9.0'),
+  ]
+  const { sections } = selectUpdateRange('0.9.0', releases, compareVersions, 10, '1.0.0-pre.1')
+  assert.deepEqual(
+    sections.map(item => item.version),
+    ['1.0.0-pre.1'],
+    '只有清单点名的那一版可破例，其它预发布仍然不列',
+  )
+})
+
+test('清单点名的版本是草稿时仍不列（草稿是没准备好，不是「测试版」）', () => {
+  const releases = [rel('1.0.0-pre.1', { draft: true })]
+  const { sections } = selectUpdateRange('0.9.0', releases, compareVersions, 10, '1.0.0-pre.1')
+  assert.deepEqual(sections, [], '草稿泄露比「没有说明」更糟')
 })
 
 test('超上限时砍最旧的，被砍条数如实报告', () => {

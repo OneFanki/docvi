@@ -20,6 +20,8 @@ on:
       - 'docs/screenshots/**'
       - 'docs/assets/logo.svg'
       - 'scripts/build-site.mjs'
+      # 页脚版本号取自 latest.json（稳定通道指针），只改它也要重新部署
+      - 'latest.json'
       - 'package.json'
       - '.github/workflows/pages.yml'
   workflow_dispatch:

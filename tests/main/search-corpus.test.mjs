@@ -35,12 +35,12 @@ function fixture() {
   }
 }
 
-test('小仓库读全文', () => {
+test('小仓库读全文', async () => {
   const f = fixture()
   try {
     f.add('a.md', '正文一')
     f.add('docs/b.md', '正文二')
-    const corpus = collectSearchCorpus(f.root)
+    const corpus = await collectSearchCorpus(f.root)
     assert.equal(corpus.fullText, true)
     const byPath = new Map(corpus.docs.map(doc => [doc.path, doc.text]))
     assert.equal(byPath.get('a.md'), '正文一')
@@ -50,11 +50,11 @@ test('小仓库读全文', () => {
   }
 })
 
-test('刚好等于上限仍是全文（边界取「超过才降级」）', () => {
+test('刚好等于上限仍是全文（边界取「超过才降级」）', async () => {
   const f = fixture()
   try {
     for (let index = 0; index < MAX_FULLTEXT_DOCS; index += 1) f.add(`d${index}.md`, 'x')
-    const corpus = collectSearchCorpus(f.root)
+    const corpus = await collectSearchCorpus(f.root)
     assert.equal(corpus.fullText, true, '等于上限不该降级')
     assert.equal(corpus.docs.length, MAX_FULLTEXT_DOCS)
   } finally {
@@ -62,13 +62,13 @@ test('刚好等于上限仍是全文（边界取「超过才降级」）', () =>
   }
 })
 
-test('超过上限只回路径：正文不入语料，fullText 为 false', () => {
+test('超过上限只回路径：正文不入语料，fullText 为 false', async () => {
   const f = fixture()
   try {
     for (let index = 0; index < MAX_FULLTEXT_DOCS + 1; index += 1) {
       f.add(`d${index}.md`, `正文 ${index}`)
     }
-    const corpus = collectSearchCorpus(f.root)
+    const corpus = await collectSearchCorpus(f.root)
     assert.equal(corpus.fullText, false)
     assert.equal(corpus.docs.length, MAX_FULLTEXT_DOCS + 1, '文件名一条都不能少')
     for (const doc of corpus.docs) {
@@ -79,7 +79,7 @@ test('超过上限只回路径：正文不入语料，fullText 为 false', () =>
   }
 })
 
-test('降级与否不改变 path 集合：排除目录两边同样生效', () => {
+test('降级与否不改变 path 集合：排除目录两边同样生效', async () => {
   const f = fixture()
   try {
     // 小仓
@@ -88,7 +88,7 @@ test('降级与否不改变 path 集合：排除目录两边同样生效', () =>
     f.add('.git/x.md', 'x')
     f.add('dist/build.md', 'x')
     f.add('assets/pic.md', 'x')
-    const small = collectSearchCorpus(f.root)
+    const small = await collectSearchCorpus(f.root)
     const smallPaths = small.docs.map(doc => doc.path).sort()
     assert.deepEqual(smallPaths, ['keep.md'], '排除目录不能进语料')
 
@@ -96,7 +96,7 @@ test('降级与否不改变 path 集合：排除目录两边同样生效', () =>
     for (let index = 0; index < MAX_FULLTEXT_DOCS; index += 1) {
       f.add(`bulk/d${index}.md`, 'x')
     }
-    const large = collectSearchCorpus(f.root)
+    const large = await collectSearchCorpus(f.root)
     assert.equal(large.fullText, false)
     const largePaths = new Set(large.docs.map(doc => doc.path))
     assert.ok(largePaths.has('keep.md'), '小仓能搜到的文件，大仓按文件名也必须能搜到')
@@ -108,12 +108,12 @@ test('降级与否不改变 path 集合：排除目录两边同样生效', () =>
   }
 })
 
-test('单篇超长在全文模式下按上限截断', () => {
+test('单篇超长在全文模式下按上限截断', async () => {
   const f = fixture()
   try {
     const huge = 'a'.repeat(600 * 1024)
     f.add('huge.md', huge)
-    const corpus = collectSearchCorpus(f.root)
+    const corpus = await collectSearchCorpus(f.root)
     assert.equal(corpus.fullText, true)
     const doc = corpus.docs.find(item => item.path === 'huge.md')
     assert.ok(doc)

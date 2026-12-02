@@ -108,6 +108,8 @@ test('README 的外链域名必须在白名单内', () => {
     'img.shields.io',
     'vuejs.org',
     'www.electronjs.org',
+    // 项目自己的介绍页（GitHub Pages，随 pages.yml 发布）
+    'onefanki.github.io',
     'localhost',
     '127.0.0.1',
   ]

@@ -18,10 +18,11 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { requireElectronBinary } from './lib/electron-bin.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const APP_DIR = join(ROOT, 'apps/desktop')
-const ELECTRON = join(ROOT, 'apps/desktop/node_modules/electron/dist/electron.exe')
+const ELECTRON = requireElectronBinary('verify-share')
 const wait = ms => new Promise(r => setTimeout(r, ms))
 
 function freePort() {
