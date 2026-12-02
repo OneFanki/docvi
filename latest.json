@@ -1,6 +1,6 @@
 {
-  "version": "1.0.0-pre.1",
-  "downloadUrl": "https://github.com/OneFanki/docvi/releases/tag/v1.0.0-pre.1",
-  "notes": "1.0 测试预览版：专注做通用 Markdown 编辑器——组件系统退役，文档改用 mermaid / 表格 / 原生 HTML 等标准写法，换个编辑器也读得懂；左栏改成一整列常驻导航，切标签不再闪、跨库不再卡。这是预览版，可能不稳定。",
+  "version": "1.0.0-pre.2",
+  "downloadUrl": "https://github.com/OneFanki/docvi/releases/tag/v1.0.0-pre.2",
+  "notes": "1.0 测试预览版（修复装机崩溃）：专注做通用 Markdown 编辑器——组件系统退役，文档改用 mermaid / 表格 / 原生 HTML 等标准写法，换个编辑器也读得懂；左栏改成一整列常驻导航，切标签不再闪、跨库不再卡。这是预览版，可能不稳定。",
   "homepage": "https://github.com/OneFanki/docvi"
 }

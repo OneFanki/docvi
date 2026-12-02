@@ -34,6 +34,16 @@
 
 ### English
 
+## [1.0.0-pre.2] - 2026-12-02
+
+### 中文
+
+- **修好装机即崩**：`1.0.0-pre.1` 双击后弹出 `Cannot find package '@docvi/plugin-runtime'`，窗口完全打不开。原因是打包时这个包被当成外部依赖、没有内联进产物，而安装包里不带 `node_modules`。现在构建完成后会自动检查产物是否自包含，再有遗漏当场失败，不会等到用户装机才发现
+
+### English
+
+- **Fixed the installer failing on launch**: `1.0.0-pre.1` crashed with `Cannot find package '@docvi/plugin-runtime'` before any window appeared. The package was left as an external import during bundling while the installer ships no `node_modules`. The build now verifies the output is self-contained and fails immediately if anything is left out, instead of waiting for a user to hit it
+
 ## [1.0.0-pre.1] - 2026-12-02
 
 ### 中文

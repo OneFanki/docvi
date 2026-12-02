@@ -30,8 +30,15 @@ export default defineConfig({
     // 不能 external——打包后的 app 里没有 pnpm 的 workspace 软链
     // yaml 也内联：安装包里不带 node_modules（pnpm workspace 软链进 asar 既大又脆弱），
     // 主进程/服务进程运行期依赖必须是零外部包
+    //
+    // ⚠️ 这份清单必须覆盖 main / service 里每一个**值引用**的包，漏一个不会在开发或
+    // verify:app 里暴露（那些环境 node_modules 齐全），只在安装包启动时炸成
+    // ERR_MODULE_NOT_FOUND——v1.0.0-pre.1 就是这样：plugin-runtime 漏了，装机即弹窗。
+    // 由 scripts/check-bundle-deps.mjs 在构建后静态断言，不再靠人记。
     plugins: [
-      externalizeDepsPlugin({ exclude: ['@docvi/shared', '@docvi/renderer-core', 'yaml'] }),
+      externalizeDepsPlugin({
+        exclude: ['@docvi/shared', '@docvi/renderer-core', '@docvi/plugin-runtime', 'yaml'],
+      }),
     ],
     resolve: { alias: aliases },
     // 服务进程是 main 构建的第二个入口：产物 out/main/service.js，由 utilityProcess.fork 拉起，

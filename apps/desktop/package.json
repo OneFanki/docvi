@@ -1,7 +1,7 @@
 {
   "name": "@docvi/desktop",
   "productName": "docvi",
-  "version": "1.0.0-pre.1",
+  "version": "1.0.0-pre.2",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -14,7 +14,7 @@
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
-    "build": "node scripts/build-share-assets.mjs && electron-vite build",
+    "build": "node scripts/build-share-assets.mjs && electron-vite build && node ../../scripts/check-bundle-deps.mjs",
     "start": "electron-vite preview",
     "test": "node --test \"../../tests/service/**/*.test.mjs\" \"../../tests/main/**/*.test.mjs\" \"../../tests/renderer/**/*.test.mjs\"",
     "typecheck": "vue-tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json",

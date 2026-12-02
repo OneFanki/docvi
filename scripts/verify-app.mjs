@@ -530,10 +530,27 @@ try {
     }
     const scopeText = (scopeBtn.textContent || '').trim()
 
+    /**
+     * 轮询等待某个条件成立。
+     *
+     * 搜索是**后台异步建索引**的（打开工作区不 await，进度显示在底栏），固定等
+     * 900ms 在机器忙时会不够——实测过「一条都没命中」的假失败：索引还在建，
+     * 查询跑在空索引上。固定时长要么不够要么白等，轮询到条件成立最稳。
+     */
+    const waitFor = async (predicate, timeoutMs = 8000) => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (predicate()) return true
+        await new Promise(r => setTimeout(r, 150))
+      }
+      return false
+    }
+
     const type = async text => {
       input.value = text
       input.dispatchEvent(new Event('input', { bubbles: true }))
-      await new Promise(r => setTimeout(r, 900))
+      // 等到「有结果」或超时：没结果时也要回一个值，由断言负责报错
+      await waitFor(() => document.querySelectorAll('.palette__doc-title').length > 0)
     }
     const docTitles = () =>
       [...document.querySelectorAll('.palette__doc-title')].map(el => (el.textContent || '').trim())
@@ -545,9 +562,9 @@ try {
     const localHits = docTitles()
     const localBadges = badges()
 
-    // 切到全部工作区
+    // 切到全部工作区：等跨库命中出现（同样不能固定时长——要补建其它库的索引）
     scopeBtn.click()
-    await new Promise(r => setTimeout(r, 1800))
+    await waitFor(() => badges().some(b => b === 'ws-b'), 12000)
     const allHits = docTitles()
     const allBadges = badges()
     const allScopeText = (document.querySelector('.palette__scope')?.textContent || '').trim()
@@ -564,7 +581,10 @@ try {
         '.palette__item',
       )
       target?.click()
-      await new Promise(r => setTimeout(r, 1800))
+      // 等左栏真的切过去：切库要扫目录 + 换树，同样不该用固定时长
+      await waitFor(
+        () => (document.querySelector('.sidebar__ws-name')?.textContent || '').trim() === 'ws-b',
+      )
       openedSwitcher = (document.querySelector('.sidebar__ws-name')?.textContent || '').trim()
       visited = (document.querySelector('.tab.is-active .tab__doc')?.textContent || '').trim()
     }
