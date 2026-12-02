@@ -5,7 +5,7 @@
 
 ## 一句话
 
-把任意 Markdown 目录变成**可浏览、可搜索**的文档应用；桌面是唯一产品形态，Markdown 原文直出、浏览器端渲染。
+把一个 Markdown 文件夹变成能读能搜的文档应用；桌面是唯一产品形态，Markdown 原文直出、浏览器端渲染。
 
 ## 单一宿主
 
@@ -29,9 +29,9 @@
 ## 核心不变量
 
 1. **零编译渲染**：md 原文直出，浏览器端渲染；改完刷新即见，没有构建等待。
-2. **表达通道只有通用格式**：标准 Markdown（GFM / mermaid / `::: tip` 容器）+ 原生 HTML
-   （交互式图解走 `<iframe sandbox="allow-scripts">`）。禁止重新引入自研声明式组件——
-   那会让文档只在 docvi 里可读。
+2. **表达通道只有通用格式**：标准 Markdown（GFM / mermaid / `::: tip` 容器 / `$…$` 公式）
+   - 原生 HTML（交互式图解走 `<iframe sandbox="allow-scripts">`）。禁止重新引入自研声明式组件——
+     那会让文档只在 docvi 里可读。
 3. **宿主差异只经 `window.docvi`**：渲染层不出现宿主实现分支，也不探测「方法是否存在」。
 4. **服务只有一份实现**：MCP / 分享 / 检索语料在 `packages/server`，桌面服务进程复用。
 5. **内容根零污染**：生成物只写 `.docvi/`。
@@ -52,12 +52,12 @@ plugins/             插件市场清单
 
 ## 技术栈
 
-| 层     | 技术                                                                     |
-| ------ | ------------------------------------------------------------------------ |
-| 渲染层 | Vue 3 + Pinia、markdown-it、shiki、mermaid、minisearch、CodeMirror 6     |
-| 服务   | Node ≥ 22.18、手写 HTTP、JSON-RPC 2.0（MCP 最小子集）                    |
-| 桌面   | Electron 45（utilityProcess 托管服务进程）                               |
-| 门禁   | Node 内置 test runner、自研 verify / verify-app / check-docs、commitlint |
+| 层     | 技术                                                                        |
+| ------ | --------------------------------------------------------------------------- |
+| 渲染层 | Vue 3 + Pinia、markdown-it、shiki、mermaid、katex、minisearch、CodeMirror 6 |
+| 服务   | Node ≥ 22.18、手写 HTTP、JSON-RPC 2.0（MCP 最小子集）                       |
+| 桌面   | Electron 45（utilityProcess 托管服务进程）                                  |
+| 门禁   | Node 内置 test runner、自研 verify / verify-app / verify-ui、commitlint     |
 
 ## 进一步阅读
 
