@@ -11,19 +11,24 @@
 const ALL = 'docvi-find'
 const CURRENT = 'docvi-find-current'
 
-/** 只在正文容器里找：目录、状态栏的文本不该被命中 */
+/** 只在正文容器里找：保留夹在非空文本之间的纯空白节点，避免把 `<code>foo</code> <code>bar</code>` 拼成 `foobar` */
 function textNodesIn(root: Node): Text[] {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const text = node.nodeValue
-      if (!text || !text.trim()) return NodeFilter.FILTER_REJECT
+      if (!text) return NodeFilter.FILTER_REJECT
       // 代码块里的 <span> 碎片很多，但文字仍是正文，保留
       return NodeFilter.FILTER_ACCEPT
     },
   })
   const out: Text[] = []
   for (let node = walker.nextNode(); node; node = walker.nextNode()) out.push(node as Text)
-  return out
+  // 去掉首尾无意义的纯空白节点，只保留夹在非空文本之间的空白分隔
+  let start = 0
+  while (start < out.length && !out[start]!.nodeValue?.trim()) start += 1
+  let end = out.length
+  while (end > start && !out[end - 1]!.nodeValue?.trim()) end -= 1
+  return start === 0 && end === out.length ? out : out.slice(start, end)
 }
 
 /**
@@ -50,13 +55,14 @@ export function collectMatches(root: HTMLElement, query: string): Range[] {
   const lower = flat.toLowerCase()
   const target = needle.toLowerCase()
 
+  let spanIdx = 0
   const pointAt = (absolute: number): { node: Text; offset: number } | null => {
-    for (const span of spans) {
-      if (absolute >= span.start && absolute < span.end) {
-        return { node: span.node, offset: absolute - span.start }
-      }
+    while (spanIdx < spans.length && spans[spanIdx]!.end <= absolute) {
+      spanIdx += 1
     }
-    return null
+    const span = spans[spanIdx]
+    if (!span || absolute < span.start) return null
+    return { node: span.node, offset: absolute - span.start }
   }
 
   const ranges: Range[] = []

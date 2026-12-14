@@ -20,8 +20,8 @@ import type { ThemeOption } from '../lib/theme-options'
  */
 const props = defineProps<{
   open: boolean
-  /** 按钮的位置：菜单以它的上沿为基线向上展开 */
-  anchor: { left: number; right: number; top: number } | null
+  /** 触发按钮元素：菜单以它的上沿为基线向上展开，且点它不算点外部 */
+  anchor: HTMLElement | null
   options: ThemeOption[]
   current: string
 }>()
@@ -50,16 +50,16 @@ watch(
 
 /** 先按锚点右缘对齐，量出宽度后再夹进视口 */
 function place(): void {
-  const anchor = props.anchor
+  const anchorRect = props.anchor?.getBoundingClientRect() ?? null
   const element = root.value
   if (!element) return
   const margin = 8
   const width = element.getBoundingClientRect().width
-  const left = anchor
-    ? Math.min(Math.max(margin, anchor.right - width), window.innerWidth - width - margin)
+  const left = anchorRect
+    ? Math.min(Math.max(margin, anchorRect.right - width), window.innerWidth - width - margin)
     : margin
-  const bottom = anchor
-    ? Math.max(margin, window.innerHeight - anchor.top + 6)
+  const bottom = anchorRect
+    ? Math.max(margin, window.innerHeight - anchorRect.top + 6)
     : Math.max(margin, window.innerHeight - 40)
   position.value = { left, bottom }
 }
@@ -102,7 +102,7 @@ function onKeydown(event: KeyboardEvent): void {
 function onPointerDown(event: MouseEvent): void {
   if (!props.open) return
   const target = event.target as Node | null
-  if (target && root.value?.contains(target)) return
+  if (target && (root.value?.contains(target) || props.anchor?.contains(target))) return
   emit('close')
 }
 

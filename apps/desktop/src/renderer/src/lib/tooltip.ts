@@ -40,9 +40,29 @@ const attached = new WeakMap<HTMLElement, Attached>()
 
 let tip: HTMLElement | null = null
 let tipTimer: number | null = null
+let pendingOwner: HTMLElement | null = null
 let owner: HTMLElement | null = null
+let globalListening = false
 /** 同一时刻只显示一个气泡：hover 到另一个元素时旧气泡必须立刻让位 */
 let current: { text: string; hint?: string; placement?: 'top' | 'bottom' } | null = null
+
+function onGlobalHide(): void {
+  hide()
+}
+
+function attachGlobalListeners(): void {
+  if (globalListening) return
+  globalListening = true
+  window.addEventListener('scroll', onGlobalHide, { capture: true, passive: true })
+  window.addEventListener('resize', onGlobalHide, { passive: true })
+}
+
+function detachGlobalListeners(): void {
+  if (!globalListening) return
+  globalListening = false
+  window.removeEventListener('scroll', onGlobalHide, true)
+  window.removeEventListener('resize', onGlobalHide)
+}
 
 function element(): HTMLElement {
   if (tip) return tip
@@ -58,6 +78,7 @@ function clearTimer(): void {
     window.clearTimeout(tipTimer)
     tipTimer = null
   }
+  pendingOwner = null
 }
 
 function hide(): void {
@@ -65,6 +86,7 @@ function hide(): void {
   owner = null
   current = null
   if (tip) tip.classList.remove('is-open')
+  detachGlobalListeners()
 }
 
 function place(target: HTMLElement, placement: 'top' | 'bottom'): void {
@@ -103,6 +125,7 @@ function show(target: HTMLElement, config: NonNullable<typeof current>): void {
   }
   node.classList.add('is-open')
   owner = target
+  attachGlobalListeners()
   // 先量尺寸再定位：宽度依赖文本，必须等节点进 DOM 之后
   place(target, config.placement ?? 'top')
 }
@@ -120,7 +143,6 @@ function readBinding(binding: Binding): {
 export const vTooltip: Directive<HTMLElement, Binding> = {
   mounted(el, binding) {
     let config = readBinding(binding.value)
-    let timer: number | null = null
 
     // 元素自身已有 aria-label 时不覆盖；没有则用提示文案补上，读屏用户也能读到
     if (!el.hasAttribute('aria-label') && config.text) el.setAttribute('aria-label', config.text)
@@ -128,27 +150,23 @@ export const vTooltip: Directive<HTMLElement, Binding> = {
     const onEnter = (): void => {
       if (!config.text) return
       clearTimer()
+      pendingOwner = el
       const delay = config.delay ?? 380
-      timer = window.setTimeout(() => {
-        timer = null
+      tipTimer = window.setTimeout(() => {
+        tipTimer = null
+        pendingOwner = null
         if (owner && owner !== el) hide()
         current = { text: config.text, hint: config.hint, placement: config.placement }
         show(el, current)
       }, delay)
     }
     const onLeave = (): void => {
-      if (timer !== null) {
-        window.clearTimeout(timer)
-        timer = null
-      }
+      if (pendingOwner === el) clearTimer()
       if (owner === el) hide()
     }
     const onPress = (): void => {
-      // 点击后气泡必须立刻消失：它常盖住刚打开的面板/菜单
-      if (owner === el) hide()
-    }
-
-    const onScroll = (): void => {
+      // 点击后气泡必须立刻消失，并取消待显示的延迟气泡：它常盖住刚打开的面板/菜单
+      if (pendingOwner === el) clearTimer()
       if (owner === el) hide()
     }
 
@@ -157,21 +175,17 @@ export const vTooltip: Directive<HTMLElement, Binding> = {
     el.addEventListener('focusin', onEnter)
     el.addEventListener('focusout', onLeave)
     el.addEventListener('mousedown', onPress)
-    window.addEventListener('scroll', onScroll, true)
-    window.addEventListener('resize', onScroll)
 
     attached.set(el, {
       show: onEnter,
       hide: onLeave,
       destroy() {
-        if (timer !== null) window.clearTimeout(timer)
+        if (pendingOwner === el) clearTimer()
         el.removeEventListener('mouseenter', onEnter)
         el.removeEventListener('mouseleave', onLeave)
         el.removeEventListener('focusin', onEnter)
         el.removeEventListener('focusout', onLeave)
         el.removeEventListener('mousedown', onPress)
-        window.removeEventListener('scroll', onScroll, true)
-        window.removeEventListener('resize', onScroll)
         if (owner === el) hide()
       },
       update(next) {

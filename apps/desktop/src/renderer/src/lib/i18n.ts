@@ -869,9 +869,14 @@ function detectInitial(): Locale {
 
 export const locale = ref<Locale>(detectInitial())
 
+// 用 bootSettings 做基线，避免「启动时没变过也写一次盘」与外部同步触发回写
+let localeInitial = locale.value
+
 /** 外部设置变更时同步语言（不写回，避免自己触发自己） */
 export function applyExternalLocale(next: unknown): void {
-  if (next === 'zh' || next === 'en') locale.value = next
+  if (next !== 'zh' && next !== 'en') return
+  localeInitial = next
+  locale.value = next
 }
 
 /**
@@ -921,8 +926,6 @@ export function useI18n() {
 }
 
 // 语言变化：同步 <html lang> 并写回 settings.json。放在模块级，切语言无需组件参与。
-// 用 bootSettings 做基线，避免「启动时没变过也写一次盘」。
-let localeInitial = locale.value
 watch(
   locale,
   next => {

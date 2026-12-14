@@ -31,6 +31,9 @@ const themes = ref<LoadedTheme[]>([])
 /** 已注入的样式表（按插件 id），停用时要能撤掉 */
 const injected = new Map<string, HTMLStyleElement>()
 
+/** 加载世代号：并发调用时只让最后一次结果落地，避免旧请求覆盖新插件状态 */
+let loadSeq = 0
+
 export function usePluginThemes() {
   /**
    * 读取插件声明的全部主题并注入样式。
@@ -38,7 +41,9 @@ export function usePluginThemes() {
    * 每插件一个 `<style>`：停用插件时整块移除，不会残留半套变量。
    */
   async function load(records: PluginRecordView[]): Promise<void> {
+    const seq = ++loadSeq
     const next: LoadedTheme[] = []
+    const pendingStyles = new Map<string, string>()
 
     for (const record of records) {
       if (!record.enabled || record.error) continue
@@ -48,6 +53,7 @@ export function usePluginThemes() {
       const blocks: string[] = []
       for (const theme of declared) {
         const tokens = await readTokens(record.name, theme.tokens)
+        if (seq !== loadSeq) return
         if (!tokens) continue
         const id = pluginThemeId(record.name, theme.id)
         const body = Object.entries(tokens)
@@ -69,21 +75,25 @@ export function usePluginThemes() {
         })
       }
 
-      if (!blocks.length) continue
-      let style = injected.get(record.name)
+      if (blocks.length) pendingStyles.set(record.name, blocks.join('\n\n'))
+    }
+
+    if (seq !== loadSeq) return
+
+    for (const [plugin, css] of pendingStyles) {
+      let style = injected.get(plugin)
       if (!style) {
         style = document.createElement('style')
-        style.dataset.pluginTheme = record.name
+        style.dataset.pluginTheme = plugin
         document.head.appendChild(style)
-        injected.set(record.name, style)
+        injected.set(plugin, style)
       }
-      style.textContent = blocks.join('\n\n')
+      style.textContent = css
     }
 
     // 清理已不存在/已停用插件注入的样式
-    const alive = new Set(records.filter(r => r.enabled && !r.error).map(r => r.name))
     for (const [plugin, style] of injected) {
-      if (alive.has(plugin)) continue
+      if (pendingStyles.has(plugin)) continue
       style.remove()
       injected.delete(plugin)
     }

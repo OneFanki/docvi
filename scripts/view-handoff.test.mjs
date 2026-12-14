@@ -17,6 +17,7 @@ const {
   leaveView,
   peekAnchor,
   rememberState,
+  renameDocument,
   stateOf,
   takeAnchor,
 } = await import('../apps/desktop/src/renderer/src/lib/view-handoff.ts')
@@ -136,16 +137,47 @@ test('空状态不入库（null 会被误当成「有快照可复用」）', () 
   assert.equal(handoff.editorStates.size, 0)
 })
 
-test('关闭文档时释放它的状态与锚点', () => {
+test('关闭文档时只释放它自己的状态与锚点，不误清其他文档的锚点', () => {
   const handoff = createHandoff()
-  rememberState(handoff, '/a.md', { undo: 1 })
-  rememberState(handoff, '/b.md', { undo: 2 })
+  rememberState(handoff, A, { undo: 1 })
+  rememberState(handoff, B, { undo: 2 })
   leaveView(handoff, A, { topLine: 10, scrollTop: 0 })
-  forgetDocument(handoff, '/a.md')
-  assert.equal(stateOf(handoff, '/a.md'), null)
-  // 别的文档不受影响
-  assert.deepEqual(stateOf(handoff, '/b.md'), { undo: 2 })
+
+  // 关掉 B：不该清掉属于 A 的锚点
+  forgetDocument(handoff, B)
+  assert.equal(stateOf(handoff, B), null)
+  assert.deepEqual(stateOf(handoff, A), { undo: 1 })
+  assert.equal(peekAnchor(handoff, A), 10)
+
+  // 关掉 A：释放 A 的状态与锚点
+  forgetDocument(handoff, A)
+  assert.equal(stateOf(handoff, A), null)
   assert.equal(handoff.anchor, null)
+})
+
+test('编辑器状态按规范化路径存取（分隔符与大小写不影响命中）', () => {
+  const handoff = createHandoff()
+  rememberState(handoff, 'C:\\WS\\Note.MD', { undo: 9 })
+  assert.deepEqual(stateOf(handoff, 'c:/ws/note.md'), { undo: 9 })
+  invalidateState(handoff, 'C:/ws/note.md')
+  assert.equal(stateOf(handoff, 'C:\\WS\\Note.MD'), null)
+})
+
+test('renameDocument 同步迁移文件与目录的编辑器快照和锚点', () => {
+  const handoff = createHandoff()
+  rememberState(handoff, 'C:/ws/dir/a.md', { undo: 3 })
+  leaveView(handoff, 'C:/ws/dir/a.md', { topLine: 24, scrollTop: 0 })
+
+  renameDocument(handoff, 'C:/ws/dir/a.md', 'C:/ws/dir/b.md')
+  assert.equal(stateOf(handoff, 'C:/ws/dir/a.md'), null)
+  assert.deepEqual(stateOf(handoff, 'C:/ws/dir/b.md'), { undo: 3 })
+  assert.equal(peekAnchor(handoff, 'C:/ws/dir/b.md'), 24)
+
+  // 目录移动：下属文档快照与锚点一起迁移
+  renameDocument(handoff, 'C:/ws/dir', 'C:/ws/archive/dir')
+  assert.equal(stateOf(handoff, 'C:/ws/dir/b.md'), null)
+  assert.deepEqual(stateOf(handoff, 'C:/ws/archive/dir/b.md'), { undo: 3 })
+  assert.equal(peekAnchor(handoff, 'C:/ws/archive/dir/b.md'), 24)
 })
 
 test('保存成功后作废快照（否则切回来 Ctrl+Z 会撤回已落盘内容）', () => {

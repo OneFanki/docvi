@@ -42,6 +42,7 @@ export function findShareForDoc<T extends ShareTargetLike>(
   if (!target) return null
 
   let viaDir: T | null = null
+  let bestLen = -1
   for (const share of shares) {
     const root = canonical(share.path)
     if (!root) continue
@@ -56,7 +57,10 @@ export function findShareForDoc<T extends ShareTargetLike>(
      */
     if (target === root || target.startsWith(`${root}/`)) {
       // 多个祖先目录同时被分享时取最深的那个：它是用户最近一次针对这片内容分享的
-      viaDir ??= share
+      if (root.length > bestLen) {
+        viaDir = share
+        bestLen = root.length
+      }
     }
   }
   return viaDir ? { share: viaDir, via: 'dir' } : null

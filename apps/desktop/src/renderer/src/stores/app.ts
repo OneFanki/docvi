@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, watch } from 'vue'
+import { ref, computed, toRaw, watch } from 'vue'
 
 import { BUILTIN_APPEARANCE } from '@docvi/shared'
 
@@ -80,14 +80,21 @@ export const useThemeStore = defineStore('theme', () => {
   /** 源码模式折行（默认折行；关掉 = 横向滚动） */
   const editorWrap = ref<EditorWrap>(boot.editorWrap)
 
+  /** 当前主题的明暗（响应式状态，随 applyAppearance 更新） */
+  const appearance = ref<'light' | 'dark'>(BUILTIN_APPEARANCE[boot.theme] ?? 'dark')
+
   /** 正在应用外部设置：此时 watch 触发的写回要跳过（否则回写覆盖外部修改） */
   let applyingExternal = false
 
-  watch(theme, value => {
-    document.documentElement.dataset.theme = value
-    void applyAppearance()
-    if (!applyingExternal) patchSettings({ theme: value })
-  })
+  watch(
+    theme,
+    value => {
+      document.documentElement.dataset.theme = value
+      void applyAppearance()
+      if (!applyingExternal) patchSettings({ theme: value })
+    },
+    { flush: 'sync' },
+  )
   /*
    * 字体：只在**切到 system** 时写属性，harmony 时删掉。
    *
@@ -96,11 +103,15 @@ export const useThemeStore = defineStore('theme', () => {
    * 的兜底分支。若反过来「harmony 时写 data-font='harmony'」，那任何漏写属性的
    * 场景都会掉回系统字体且无人察觉。
    */
-  watch(fontFamily, value => {
-    if (value === 'system') document.documentElement.dataset.font = 'system'
-    else delete document.documentElement.dataset.font
-    if (!applyingExternal) patchSettings({ fontFamily: value })
-  })
+  watch(
+    fontFamily,
+    value => {
+      if (value === 'system') document.documentElement.dataset.font = 'system'
+      else delete document.documentElement.dataset.font
+      if (!applyingExternal) patchSettings({ fontFamily: value })
+    },
+    { flush: 'sync' },
+  )
   /*
    * 英数等宽：关闭时写 `off`，开启时删掉属性。
    *
@@ -108,23 +119,39 @@ export const useThemeStore = defineStore('theme', () => {
    * 属性缺失必须等于开启。写 `data-mono-latin="on"` 会让任何漏写属性的场景
    * （全新安装、老设置文件、导出产物）都静默掉回非等宽。
    */
-  watch(monoLatin, value => {
-    if (value) delete document.documentElement.dataset.monoLatin
-    else document.documentElement.dataset.monoLatin = 'off'
-    if (!applyingExternal) patchSettings({ monoLatin: value })
-  })
-  watch(contentWidth, value => {
-    // 挂到根节点：阅读列与编辑区都读这一个属性，切模式不会一宽一窄
-    document.documentElement.dataset.contentWidth = value
-    if (!applyingExternal) patchSettings({ contentWidth: value })
-  })
-  watch(sidebarCollapsed, value => {
-    document.documentElement.dataset.sidebar = value ? 'collapsed' : 'expanded'
-    if (!applyingExternal) patchSettings({ sidebarCollapsed: value })
-  })
-  watch(editorWrap, value => {
-    if (!applyingExternal) patchSettings({ editorWrap: value })
-  })
+  watch(
+    monoLatin,
+    value => {
+      if (value) delete document.documentElement.dataset.monoLatin
+      else document.documentElement.dataset.monoLatin = 'off'
+      if (!applyingExternal) patchSettings({ monoLatin: value })
+    },
+    { flush: 'sync' },
+  )
+  watch(
+    contentWidth,
+    value => {
+      // 挂到根节点：阅读列与编辑区都读这一个属性，切模式不会一宽一窄
+      document.documentElement.dataset.contentWidth = value
+      if (!applyingExternal) patchSettings({ contentWidth: value })
+    },
+    { flush: 'sync' },
+  )
+  watch(
+    sidebarCollapsed,
+    value => {
+      document.documentElement.dataset.sidebar = value ? 'collapsed' : 'expanded'
+      if (!applyingExternal) patchSettings({ sidebarCollapsed: value })
+    },
+    { flush: 'sync' },
+  )
+  watch(
+    editorWrap,
+    value => {
+      if (!applyingExternal) patchSettings({ editorWrap: value })
+    },
+    { flush: 'sync' },
+  )
 
   function setTheme(value: ThemeKey): void {
     theme.value = value
@@ -164,9 +191,10 @@ export const useThemeStore = defineStore('theme', () => {
   async function applyAppearance(): Promise<void> {
     const { pluginThemes } = await import('../lib/plugin-themes')
     const loaded = pluginThemes.themes.value.find(item => item.id === theme.value)
-    const appearance = loaded?.appearance ?? BUILTIN_APPEARANCE[theme.value] ?? 'dark'
-    document.documentElement.dataset.appearance = appearance
-    await window.docvi.setWindowAppearance(appearance)
+    const next = loaded?.appearance ?? BUILTIN_APPEARANCE[theme.value] ?? 'dark'
+    appearance.value = next
+    document.documentElement.dataset.appearance = next
+    await window.docvi.setWindowAppearance(next)
   }
 
   /** 应用一份外部设置（settings.json 被 AI/用户改了，或启动时校准） */
@@ -203,17 +231,6 @@ export const useThemeStore = defineStore('theme', () => {
       // 清不掉也无害：已迁移过，下次启动不会再读
     }
   }
-
-  /**
-   * 当前主题的明暗。
-   *
-   * 读 `data-appearance` 而不是重算一遍：`applyAppearance` 已经把「插件主题声明 >
-   * 内置表 > 默认深色」三级解析的结果写进 DOM，这里再走一遍解析等于把同一套规则
-   * 抄两份。DOM 值是唯一事实来源，主进程的 titleBarOverlay 也是照它画的。
-   */
-  const appearance = computed<'light' | 'dark'>(() =>
-    document.documentElement.dataset.appearance === 'light' ? 'light' : 'dark',
-  )
 
   return {
     theme,
@@ -371,6 +388,10 @@ export const useAppStore = defineStore('app', () => {
       tree.value = []
       // 同样走 openWorkspace：直接 loadTree 没有归属保护，可能与在途刷新撞车
       if (next) await openWorkspace(next)
+      else treeWorkspaceId.value = null
+    } else if (treeWorkspaceId.value === id) {
+      tree.value = []
+      treeWorkspaceId.value = null
     }
     return true
   }
@@ -501,6 +522,31 @@ export const useAppStore = defineStore('app', () => {
    * 新对象会让整棵树重新 diff（大库上肉眼可见地卡一下），而绝大多数保存
    * （正文改动、frontmatter 没动 order）根本不改变树的形状。
    */
+  /** 零分配对比两棵目录树是否完全一致，避免大库每次静默刷新做整树 JSON.stringify */
+  function sameTree(a: readonly TreeNode[], b: readonly TreeNode[]): boolean {
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i += 1) {
+      const left = a[i]!
+      const right = b[i]!
+      if (
+        left.path !== right.path ||
+        left.name !== right.name ||
+        left.type !== right.type ||
+        left.landing !== right.landing
+      ) {
+        return false
+      }
+      const leftChildren = left.children
+      const rightChildren = right.children
+      if (leftChildren || rightChildren) {
+        if (!leftChildren || !rightChildren || !sameTree(leftChildren, rightChildren)) {
+          return false
+        }
+      }
+    }
+    return true
+  }
+
   async function loadTree(workspaceId: string, options: { quiet?: boolean } = {}): Promise<void> {
     const seq = ++treeSeq
     const quiet = options.quiet === true
@@ -514,9 +560,7 @@ export const useAppStore = defineStore('app', () => {
       // 期间又发起了新的扫描：这次结果已经过时，丢弃（含错误）
       if (seq !== treeSeq) return
       const nodes = unwrap(result) ?? []
-      const sameShape =
-        treeWorkspaceId.value === workspaceId &&
-        JSON.stringify(tree.value) === JSON.stringify(nodes)
+      const sameShape = treeWorkspaceId.value === workspaceId && sameTree(toRaw(tree.value), nodes)
       if (!sameShape) tree.value = nodes
       treeWorkspaceId.value = workspaceId
     } finally {

@@ -196,14 +196,19 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
+function onResize(): void {
+  if (props.open) place()
+}
+
 onMounted(() => {
   // 捕获阶段：必须早于 CM6 自己的 keymap 与编辑器冒泡处理
   window.addEventListener('keydown', onKeydown, true)
-  window.addEventListener('resize', () => props.open && place())
+  window.addEventListener('resize', onResize)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown, true)
+  window.removeEventListener('resize', onResize)
 })
 </script>
 

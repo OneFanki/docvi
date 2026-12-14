@@ -128,20 +128,61 @@ export const useDocumentStore = defineStore('documents', () => {
     if (record) record.text = text
   }
 
-  /** 保存成功：缓冲区与基线合一 */
+  /** 保存成功：更新基线（不动 record.text，避免异步保存期间的并发输入被覆盖） */
   function markSaved(
     absolutePath: string,
     payload: { mtime: number; size: number; text: string },
   ): void {
     const record = get(absolutePath)
     if (!record) return
-    record.text = payload.text
     record.savedText = payload.text
     record.diskText = payload.text
     record.mtime = payload.mtime
     record.diskMtime = payload.mtime
     record.size = payload.size
     record.conflict = false
+  }
+
+  /** 重命名 / 移动文件或目录后迁移动态记录（保留未保存缓冲区） */
+  function move(
+    oldAbsPath: string,
+    newAbsPath: string,
+    newRelPath: string,
+    newName?: string,
+  ): void {
+    const oldKey = keyOf(oldAbsPath)
+    const newAbs = newAbsPath.replaceAll('\\', '/')
+    const newKey = keyOf(newAbs)
+    if (!oldKey || !newKey || oldKey === newKey) return
+
+    const exact = records.value.get(oldKey)
+    if (exact) {
+      records.value.delete(oldKey)
+      exact.absolutePath = newAbs
+      exact.relPath = newRelPath
+      if (newName) exact.name = newName
+      records.value.set(newKey, exact)
+      return
+    }
+
+    // 目录改名/移动：同步迁移该目录下所有已打开文档的记录
+    const oldPrefix = `${oldKey.replace(/\/+$/, '')}/`
+    const newBase = newAbs.replace(/\/+$/, '')
+    const newRelBase = newRelPath.replaceAll('\\', '/').replace(/\/+$/, '')
+    const updates: Array<[string, string, DocumentRecord]> = []
+    for (const [key, record] of records.value) {
+      if (!key.startsWith(oldPrefix)) continue
+      const tail = record.absolutePath.replaceAll('\\', '/').slice(oldPrefix.length)
+      const nextAbs = `${newBase}/${tail}`
+      const nextRel = newRelBase ? `${newRelBase}/${tail}` : tail
+      record.absolutePath = nextAbs
+      record.relPath = nextRel
+      updates.push([key, keyOf(nextAbs), record])
+    }
+    for (const [fromKey, toKey, record] of updates) {
+      records.value.delete(fromKey)
+      records.value.set(toKey, record)
+    }
   }
 
   /**
@@ -194,6 +235,7 @@ export const useDocumentStore = defineStore('documents', () => {
     load,
     setText,
     markSaved,
+    move,
     applyExternal,
     reloadFromDisk,
   }

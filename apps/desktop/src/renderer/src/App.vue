@@ -46,7 +46,7 @@ import { usePluginStore } from './stores/plugins'
 import { useServiceStore } from './stores/service'
 import { useI18n, applyExternalLocale, migrateLegacyLocale } from './lib/i18n'
 import { MOD_LABEL, TAB_MOD_LABEL } from './lib/shortcuts'
-import { sameDocumentPath } from './lib/external-change'
+import { decideExternalChange, sameDocumentPath } from './lib/external-change'
 import { chooseRestoreStrategy } from './lib/reader-position'
 import { startPerfTimer, setPerfTracing } from './lib/perf'
 import { findShareForDoc } from './lib/share-match'
@@ -65,6 +65,7 @@ import {
   leaveView,
   peekAnchor,
   rememberState,
+  renameDocument,
   stateOf,
   takeAnchor,
 } from './lib/view-handoff'
@@ -517,8 +518,8 @@ onMounted(async () => {
   tabs.syncWorkspaceNames(new Map(store.workspaces.map(item => [item.id, item.name])))
 
   await plugins.load()
-  await pluginThemes.load(plugins.records)
-  theme.dropPluginThemes(key => !pluginThemes.themes.value.some(item => item.id === key))
+  await syncPluginThemes(plugins.records, false)
+  pluginsBooted = true
 
   /*
    * 启动落点（ADR-0008）：不再有文档库首屏。
@@ -585,6 +586,15 @@ onMounted(async () => {
  * `syncWorkspaceWatchers`），再挂一个单文件 watcher 会让同一次改盘走两条链路，
  * 结果是读两遍盘、弹两条「已在磁盘上更新」。
  */
+/**
+ * 刚刚在本次切文档动作里新鲜读过盘的绝对路径。
+ *
+ * `openDoc` / `navigateInTab` / `openStandalone` 在激活新文档前已经 `readDoc` +
+ * `documents.load(payload)`；紧接着 `watch(activeRef.absolutePath)` 会同步触发，
+ * 跳过这次多余的重读，既省一次 IPC 读盘，也从源头避免切文档瞬间触发外部改动流程。
+ */
+let freshlyLoadedPath: string | null = null
+
 watch(
   () => activeRef.value?.absolutePath ?? null,
   async (path, previous) => {
@@ -592,8 +602,14 @@ watch(
     if (previous && (!path || !sameDocumentPath(previous, path))) {
       void window.docvi.docUnwatch(previous)
     }
-    if (!path) return
+    if (!path) {
+      freshlyLoadedPath = null
+      return
+    }
     if (!activeRef.value?.workspaceId) void window.docvi.docWatch(path)
+    const justLoaded = freshlyLoadedPath
+    freshlyLoadedPath = null
+    if (justLoaded && sameDocumentPath(justLoaded, path)) return
     // 切回已装载的文档：先补读一次。后台标签期间收不到事件（只监视当前文档），
     // 不补读就会看到别人改过之前的旧正文
     if (documents.get(path)) await onExternalChange(path)
@@ -646,7 +662,22 @@ onBeforeUnmount(() => {
   watchingWorkspaces.clear()
   for (const off of themeCommandUnregisters) off()
   searchIndex.dispose()
-  if (errorTimer) clearTimeout(errorTimer)
+  if (errorTimer) {
+    clearTimeout(errorTimer)
+    errorTimer = null
+  }
+  if (noticeTimer) {
+    clearTimeout(noticeTimer)
+    noticeTimer = null
+  }
+  if (shareToastTimer) {
+    clearTimeout(shareToastTimer)
+    shareToastTimer = null
+  }
+  if (splitTimer !== null) {
+    window.clearTimeout(splitTimer)
+    splitTimer = null
+  }
 })
 
 /* ---------- 文档装载 ---------- */
@@ -701,20 +732,6 @@ async function readLatest(absolutePath: string): Promise<DocPayload | null> {
   return result.ok ? result.data : null
 }
 
-type ExternalVerdict = 'adopted' | 'conflict' | 'ignored' | 'failed'
-
-async function applyExternalChange(absolutePath: string): Promise<ExternalVerdict> {
-  const record = documents.get(absolutePath)
-  if (!record) return 'ignored'
-  const payload = await readLatest(record.absolutePath)
-  if (!payload) return 'failed'
-  return documents.applyExternal(record.absolutePath, {
-    text: payload.text,
-    mtime: payload.mtime,
-    size: payload.size,
-  })
-}
-
 /**
  * watcher 推送的处理。
  *
@@ -724,27 +741,47 @@ async function applyExternalChange(absolutePath: string): Promise<ExternalVerdic
  * 用户会怀疑是不是自己看错了。
  */
 async function onExternalChange(absolutePath: string): Promise<void> {
+  const record = documents.get(absolutePath)
+  if (!record) return
+  const payload = await readLatest(record.absolutePath)
   const active = activeRef.value
-  const isVisible = active ? sameDocumentPath(active.absolutePath, absolutePath) : false
+  const isVisible = active ? sameDocumentPath(active.absolutePath, record.absolutePath) : false
+  if (!payload) {
+    // 可见文档读不到磁盘内容：多半是文件被移走/删除。保持沉默会让界面一直显示旧内容
+    if (isVisible) store.setError(t('doc.reloadFailed'))
+    return
+  }
   /*
-   * 与工作区级路径同一口径：重渲染前先记源行锚点，否则阅读态会被打回顶部
-   * （`ref.scrollY` 在外部改盘这条路径上没有更新过）。编辑态不记，理由同那里。
+   * 只有「即将真的替换正文」且「ReaderView 当前 DOM 正在显示的就是这篇文档」时，
+   * 才在 applyExternal 之前记录源行锚点：
+   *  - 切文档瞬间 `watch(activeRef.absolutePath)` 早于 ReaderView 重渲染触发，此时
+   *    ReaderView 里还是上一篇文档的 DOM；无条件记锚点会把上一篇的 topLine 贴到
+   *    新文档路径上，导致新文档一打开就滚到上一篇的位置（2026-12-10 踩坑）；
+   *  - 内容没变（ignored）或冲突不替换正文（conflict）时绝不能往 handoff 塞孤儿锚点。
    */
-  if (isVisible && !editing.value) {
-    leaveView(handoff, absolutePath, {
+  const willAdopt = decideExternalChange(record, payload) === 'adopted'
+  const renderedPath = readerRef.value?.getRenderedPath() ?? ''
+  if (
+    willAdopt &&
+    isVisible &&
+    !editing.value &&
+    sameDocumentPath(renderedPath, record.absolutePath)
+  ) {
+    leaveView(handoff, record.absolutePath, {
       topLine: readerRef.value?.getTopLine() ?? -1,
       scrollTop: readerRef.value?.getScroll() ?? 0,
     })
     touched()
   }
-  const verdict = await applyExternalChange(absolutePath)
+  const verdict = documents.applyExternal(record.absolutePath, {
+    text: payload.text,
+    mtime: payload.mtime,
+    size: payload.size,
+  })
   if (!isVisible) return
   if (verdict === 'adopted') showNotice(t('doc.externalAdopted', { name: active?.title ?? '' }))
   else if (verdict === 'conflict' && !editing.value) {
     store.setError(t('doc.externalConflict', { name: active?.title ?? '' }))
-  } else if (verdict === 'failed') {
-    // 可见文档读不到磁盘内容：多半是文件被移走/删除。保持沉默会让界面一直显示旧内容
-    store.setError(t('doc.reloadFailed'))
   }
 }
 
@@ -784,7 +821,6 @@ async function onWorkspaceFilesChanged(change: WorkspaceFilesChange): Promise<vo
   }
 
   // 3) 已打开文档的缓冲区。按路径过滤，只重读真正受影响的
-  const activePath = activeRef.value?.absolutePath ?? null
   const seen = new Set<string>()
   const missing: string[] = []
   for (const tab of tabs.tabs) {
@@ -804,22 +840,23 @@ async function onWorkspaceFilesChanged(change: WorkspaceFilesChange): Promise<vo
         missing.push(ref.title)
         continue
       }
-      const isVisible = activePath ? sameDocumentPath(activePath, record.absolutePath) : false
+      const currentActivePath = activeRef.value?.absolutePath ?? null
+      const isVisible = currentActivePath
+        ? sameDocumentPath(currentActivePath, record.absolutePath)
+        : false
       /*
-       * 可见文档即将重渲染：先把「正在看哪一行」记成锚点。
-       *
-       * 必须在 applyExternal **之前**取——那一步会替换正文并触发重渲染，之后再读
-       * DOM 拿到的已经是新排版后的滚动位置。
-       *
-       * 不记锚点的话，`onRendered` 只能退回 `ref.scrollY`；而那个值只在切标签时
-       * 写入，外部改盘这条路径上还是旧值（首次打开甚至为 0），于是每次文件变更
-       * 都表现为「文档跳回顶部」。源行是内容坐标，正文变了仍指向同一段内容，
-       * 是这里唯一正确的恢复依据。
-       *
-       * 编辑态不在此列：缓冲区有改动时 applyExternal 会判成 conflict 而不替换正文，
-       * 编辑器自己维持光标与滚动，抢着记锚点反而会在下次渲染时把它拽走。
+       * 可见文档即将替换正文并重渲染：先确认真的会采用（adopted）且 ReaderView
+       * 当前 DOM 显示的确实是这一篇，再把「正在看哪一行」记成锚点，防止把上一篇
+       * 文档的滚动行号错贴到新文档或留下未消费的孤儿锚点。
        */
-      if (isVisible && !editing.value) {
+      const willAdopt = decideExternalChange(record, payload) === 'adopted'
+      const renderedPath = readerRef.value?.getRenderedPath() ?? ''
+      if (
+        willAdopt &&
+        isVisible &&
+        !editing.value &&
+        sameDocumentPath(renderedPath, record.absolutePath)
+      ) {
         leaveView(handoff, record.absolutePath, {
           topLine: readerRef.value?.getTopLine() ?? -1,
           scrollTop: readerRef.value?.getScroll() ?? 0,
@@ -1056,21 +1093,19 @@ function rememberReadingPosition(): void {
  * 边记」。只有前者的话，用户滚完但还没切走的这段时间位置从未落盘，任何一次
  * 重新应用位置（切标签回来、重渲染）都会拿到陈旧值——表现为回顶。
  */
-function onReaderScrolled(payload: { topLine: number; scrollY: number }): void {
+function onReaderScrolled(payload: { path: string; topLine: number; scrollY: number }): void {
   const tabId = tabs.activeId
-  if (!tabId) return
+  const active = activeRef.value
+  if (!tabId || !active || !sameDocumentPath(payload.path, active.absolutePath)) return
   logPosition({ via: 'report', scrollY: Math.round(payload.scrollY), topLine: payload.topLine })
   tabs.setScroll(tabId, payload.scrollY, payload.topLine, layoutSignature())
 }
 
 /* ---------- 标签操作 ---------- */
 
-/** 激活标签：写回滚动 → 切上下文 → 装载内容 */
-async function activateTab(id: string): Promise<void> {
-  if (id === tabs.activeId) return
-  rememberReadingPosition()
+/** 激活目标标签后的统一收尾：退出编辑态 → 滚动标签可见 → 装载内容 → 恢复滚动 */
+async function afterTabActivated(): Promise<void> {
   docMode.value = 'read'
-  tabs.activate(id)
   const tab = activeTab.value
   if (!tab) return
   void tabBarRef.value?.revealTab(tab.id)
@@ -1095,6 +1130,14 @@ async function activateTab(id: string): Promise<void> {
   await restoreScroll()
 }
 
+/** 激活标签：写回滚动 → 切上下文 → 装载内容 */
+async function activateTab(id: string): Promise<void> {
+  if (id === tabs.activeId) return
+  rememberReadingPosition()
+  tabs.activate(id)
+  await afterTabActivated()
+}
+
 /**
  * 从工作区切换器 / 命令面板进入一个工作区：开一个新标签落到它的落地页。
  *
@@ -1103,11 +1146,13 @@ async function activateTab(id: string): Promise<void> {
 async function openWorkspaceTab(workspaceId: string): Promise<void> {
   const workspace = store.workspaces.find(item => item.id === workspaceId)
   if (!workspace) return
+  rememberReadingPosition()
   const result = tabs.openWorkspace({ id: workspace.id, name: workspace.name })
   if (!result.tab) {
     store.setError(result.rejected ?? t('error.tabLimit'))
     return
   }
+  docMode.value = 'read'
   await ensureTabReady(result.tab)
   // 默认落到落地页，让用户第一眼看到内容
   const landing = findLanding(store.tree)
@@ -1216,14 +1261,14 @@ async function onContentNavigate(href: string): Promise<void> {
     return
   }
   if (target === activeRef.value?.relPath) {
-    if (hash) readerRef.value?.scrollTo(`#${cssEscape(hash)}`)
+    if (hash) readerRef.value?.scrollTo(`#${CSS.escape(hash)}`)
     return
   }
   await navigateInTab(current.id, target, false)
   if (hash) {
     // 渲染是异步的：等这一轮 DOM 稳定后再滚到锚点
     await nextTick()
-    window.setTimeout(() => readerRef.value?.scrollTo(`#${cssEscape(hash)}`), 120)
+    window.setTimeout(() => readerRef.value?.scrollTo(`#${CSS.escape(hash)}`), 120)
   }
 }
 
@@ -1233,11 +1278,6 @@ function safeDecode(text: string): string {
   } catch {
     return text
   }
-}
-
-/** CSS.escape 的替代：只转义会破坏选择器的字符（锚点 id 里常见空格与点） */
-function cssEscape(value: string): string {
-  return value.replace(/["\\]/g, '\\$&')
 }
 
 /** 目录树里找第一篇可显示的文档（优先目录落地页） */
@@ -1331,6 +1371,7 @@ async function navigateInTab(tabId: string, relPath: string, newTab: boolean): P
   const payload = await store.readDoc(workspaceId, relPath)
   if (!payload) return
   if (newTab) {
+    rememberReadingPosition()
     // 名字只从工作区注册表取：`scopeLabel || workspaceId` 会把哈希写到标签上
     const name = store.workspaces.find(item => item.id === workspaceId)?.name ?? ''
     const result = tabs.openWorkspace({ id: workspaceId, name })
@@ -1338,6 +1379,9 @@ async function navigateInTab(tabId: string, relPath: string, newTab: boolean): P
       store.setError(result.rejected ?? t('error.tabLimit'))
       return
     }
+    const record = documents.load(payload)
+    record.workspaceId = workspaceId
+    freshlyLoadedPath = payload.absolutePath
     tabs.navigate(result.tab.id, {
       key: `workspace:${workspaceId}:${relPath}`,
       workspaceId,
@@ -1348,6 +1392,7 @@ async function navigateInTab(tabId: string, relPath: string, newTab: boolean): P
       topLine: -1,
       layoutKey: '',
     })
+    docMode.value = 'read'
     await syncSidebarTo(workspaceId)
     revealInTree(relPath)
     await ensureDocLoaded(tabs.currentDocOf(result.tab.id) as DocRef)
@@ -1358,6 +1403,7 @@ async function navigateInTab(tabId: string, relPath: string, newTab: boolean): P
   rememberReadingPosition()
   const record = documents.load(payload)
   record.workspaceId = workspaceId
+  freshlyLoadedPath = payload.absolutePath
   // 深层文档：先同步左栏并展开祖先，再落标签——否则树里看不到刚打开的这一行
   await syncSidebarTo(workspaceId)
   revealInTree(relPath)
@@ -1409,6 +1455,7 @@ async function openDoc(path: string, pin = false): Promise<void> {
   rememberReadingPosition()
   const record = documents.load(payload)
   record.workspaceId = workspaceId
+  freshlyLoadedPath = payload.absolutePath
 
   const result = tabs.openDoc(
     { id: workspace.id, name: workspace.name },
@@ -1454,11 +1501,13 @@ async function openDocInWorkspace(payload: { workspaceId: string; path: string }
     store.setError(t('error.workspaceMissing'))
     return
   }
+  rememberReadingPosition()
   const result = tabs.openWorkspace({ id: workspace.id, name: workspace.name })
   if (!result.tab) {
     store.setError(result.rejected ?? t('error.tabLimit'))
     return
   }
+  docMode.value = 'read'
   await ensureTabReady(result.tab)
   await navigateInTab(result.tab.id, payload.path, false)
 }
@@ -1477,11 +1526,40 @@ function onPaletteIndexAll(): void {
   )
 }
 
-/** 目录树右键：在新标签页打开 */
+/** 目录树右键：在新标签页打开（取左栏当前工作区，而非活动标签所属工作区） */
 async function openDocNewTab(path: string): Promise<void> {
-  const tabId = tabs.activeId
-  if (!tabId) return
-  await navigateInTab(tabId, path, true)
+  const workspaceId = store.activeWorkspaceId
+  const workspace = store.activeWorkspace
+  if (!workspaceId || !workspace) return
+  const payload = await store.readDoc(workspaceId, path)
+  if (!payload) return
+  rememberReadingPosition()
+  const result = tabs.openWorkspace({ id: workspace.id, name: workspace.name })
+  if (!result.tab) {
+    store.setError(result.rejected ?? t('error.tabLimit'))
+    return
+  }
+  const record = documents.load(payload)
+  record.workspaceId = workspaceId
+  freshlyLoadedPath = payload.absolutePath
+  tabs.navigate(result.tab.id, {
+    key: `workspace:${workspaceId}:${path}`,
+    workspaceId,
+    relPath: path,
+    absolutePath: payload.absolutePath,
+    title: payload.title,
+    scrollY: 0,
+    topLine: -1,
+    layoutKey: '',
+  })
+  docMode.value = 'read'
+  revealInTree(path)
+  await store.touchRecent({
+    path: payload.absolutePath,
+    workspaceId,
+    relPath: path,
+    title: payload.title,
+  })
   await nextTick()
   readerRef.value?.restoreScroll(0)
 }
@@ -1499,12 +1577,15 @@ async function openStandalone(absolutePath: string): Promise<void> {
     if (!workspace) return
     const payload = await store.readDoc(inside.workspaceId, inside.relPath)
     if (!payload) return
+    rememberReadingPosition()
     const result = tabs.openWorkspace({ id: workspace.id, name: workspace.name })
     if (!result.tab) {
       store.setError(result.rejected ?? t('error.tabLimit'))
       return
     }
-    documents.load(payload)
+    const record = documents.load(payload)
+    record.workspaceId = workspace.id
+    freshlyLoadedPath = payload.absolutePath
     tabs.navigate(result.tab.id, {
       key: `workspace:${workspace.id}:${inside.relPath}`,
       workspaceId: workspace.id,
@@ -1515,6 +1596,7 @@ async function openStandalone(absolutePath: string): Promise<void> {
       topLine: -1,
       layoutKey: '',
     })
+    docMode.value = 'read'
     await ensureTabReady(result.tab)
     await store.touchRecent({
       path: payload.absolutePath,
@@ -1527,12 +1609,15 @@ async function openStandalone(absolutePath: string): Promise<void> {
 
   const payload = await store.readFile(absolutePath)
   if (!payload) return
+  rememberReadingPosition()
+  documents.load(payload)
+  freshlyLoadedPath = payload.absolutePath
   const result = tabs.openFile({ absolutePath: payload.absolutePath, title: payload.title })
   if (!result.tab) {
     store.setError(result.rejected ?? t('error.tabLimit'))
     return
   }
-  documents.load(payload)
+  docMode.value = 'read'
   await store.touchRecent({
     path: payload.absolutePath,
     workspaceId: null,
@@ -1610,7 +1695,12 @@ async function adoptWorkspace(root: string): Promise<void> {
 async function removeWorkspace(id: string): Promise<void> {
   const ok = await store.removeWorkspace(id)
   if (!ok) return
-  tabs.closeByWorkspace(id)
+  const prevActiveId = tabs.activeId
+  const removed = tabs.closeByWorkspace(id)
+  searchIndex.invalidate(id)
+  if (prevActiveId && removed.includes(prevActiveId)) {
+    await afterTabActivated()
+  }
   if (store.activeWorkspaceId) void searchIndex.index(store.activeWorkspaceId)
 }
 
@@ -1661,7 +1751,7 @@ async function sharePath(target: string): Promise<void> {
       { id: 'enable', label: t('share.lanEnable'), tone: 'primary' },
       { id: 'localOnly', label: t('share.lanLocalOnly') },
     ])
-    if (choice === null) return
+    if (choice !== 'enable' && choice !== 'localOnly') return
     // setLan 自己会重绑并等到服务重新监听（主进程里有 5s 上限），
     // 这里不要再加一次 restart——那会把刚绑好的端口又拆一遍。
     if (choice === 'enable') await service.setLan(true)
@@ -1754,7 +1844,6 @@ async function closeTab(id: string): Promise<boolean> {
       [
         { id: 'save', label: t('confirm.save'), tone: 'primary' },
         { id: 'discard', label: t('confirm.discard'), tone: 'danger' },
-        { id: 'cancel', label: t('confirm.cancel'), tone: 'ghost' },
       ],
     )
     if (!choice || choice === 'cancel') return false
@@ -1788,16 +1877,22 @@ async function closeTab(id: string): Promise<boolean> {
   const closingActive = tabs.activeId === id
   tabs.close(id)
   /*
-   * 标签关掉就释放它的编辑器状态（撤销栈）与锚点。
+   * 标签关掉就释放它的编辑器状态（撤销栈）与锚点（若还有其它标签引用同一文件则保留）。
    * 不释放的话，同一篇文档在本次会话里反复开关会持续堆 EditorState——每个都
    * 含完整 history，长会话下是实打实的内存泄漏；而且重新打开时旧撤销栈还会
    * 复活，用户按 Ctrl+Z 会撤到「上次关闭前」的内容，看起来像文件被改了。
    */
-  if (ref) forgetDocument(handoff, ref.absolutePath)
-  touched()
+  if (ref) {
+    const stillReferenced = tabs.tabs.some(item =>
+      item.history.some(entry => sameDocumentPath(entry.absolutePath, ref.absolutePath)),
+    )
+    if (!stillReferenced) {
+      forgetDocument(handoff, ref.absolutePath)
+      touched()
+    }
+  }
   if (closingActive) {
-    const next = tabs.activeTab
-    if (next) await activateTab(next.id)
+    await afterTabActivated()
   }
   return true
 }
@@ -1805,16 +1900,21 @@ async function closeTab(id: string): Promise<boolean> {
 async function closeOthers(tabId: string): Promise<void> {
   const victims = tabs.tabs.filter(tab => tab.id !== tabId)
   for (const tab of victims) {
-    if (tab.id === tabs.activeId) continue
-    await closeTab(tab.id)
+    if (!tabs.tabs.some(item => item.id === tab.id)) continue
+    const ok = await closeTab(tab.id)
+    if (!ok) return
   }
 }
 
 async function closeRight(tabId: string): Promise<void> {
   const index = tabs.tabs.findIndex(tab => tab.id === tabId)
   if (index < 0) return
-  const victims = tabs.tabs.filter((tab, at) => at > index)
-  for (const tab of victims) await closeTab(tab.id)
+  const victims = tabs.tabs.filter((_tab, at) => at > index)
+  for (const tab of victims) {
+    if (!tabs.tabs.some(item => item.id === tab.id)) continue
+    const ok = await closeTab(tab.id)
+    if (!ok) return
+  }
 }
 
 /**
@@ -1847,16 +1947,19 @@ async function copyTab(tabId: string): Promise<void> {
 
   if (!ref) {
     // 页面型标签（设置 / 插件）与空工作区标签：单例语义不允许复制，直接激活
+    docMode.value = 'read'
     tabs.activate(tabId)
     return
   }
   if (!tab.workspaceId) {
     // 单文件标签：按绝对路径重开一个（不用 workspace 路径，它可能已不在库内）
+    rememberReadingPosition()
     const result = tabs.openFile({ absolutePath: ref.absolutePath, title: ref.title })
     if (!result.tab) {
       store.setError(result.rejected ?? t('error.tabLimit'))
       return
     }
+    docMode.value = 'read'
     await ensureDocLoaded(tabs.currentDocOf(result.tab.id) as DocRef)
     return
   }
@@ -2167,7 +2270,20 @@ function newEntry(kind: 'file' | 'dir', dirRelPath = ''): void {
   })
 }
 
-/** 重命名：改名后如果这个文件正开着，把标签里的路径也一起换掉 */
+/** 文件或目录重命名 / 移动后，同步更新所有标签历史、已打开缓冲区与视图切换状态 */
+function syncPathMoved(workspaceId: string, fromRel: string, toRel: string): void {
+  tabs.replacePath(workspaceId, fromRel, toRel)
+  const entry = store.workspaces.find(item => item.id === workspaceId)
+  if (!entry) return
+  const root = entry.root.replaceAll('\\', '/').replace(/\/+$/, '')
+  const oldAbs = `${root}/${fromRel.replaceAll('\\', '/')}`
+  const newAbs = `${root}/${toRel.replaceAll('\\', '/')}`
+  documents.move(oldAbs, newAbs, toRel, baseNameOf(toRel).replace(/\.md$/i, ''))
+  renameDocument(handoff, oldAbs, newAbs)
+  touched()
+}
+
+/** 重命名：改名后如果这个文件正开着，把标签、缓冲区与视图交接里的路径也一起换掉 */
 async function renameEntry(relPath: string): Promise<void> {
   const workspaceId = treeWorkspaceId()
   if (!workspaceId) return
@@ -2179,11 +2295,8 @@ async function renameEntry(relPath: string): Promise<void> {
     onConfirm: async value => {
       const nextPath = await store.renameEntry(workspaceId, relPath, value)
       if (!nextPath) return
-      tabs.replacePath(workspaceId, relPath, nextPath)
-      // 已打开的记录按新路径重读，否则旧记录会挂在已经不存在的路径上
-      if (documents.get(activeRef.value?.absolutePath ?? '')) {
-        await reloadAfterMove(workspaceId, nextPath)
-      }
+      syncPathMoved(workspaceId, relPath, nextPath)
+      await reloadAfterMove(workspaceId, nextPath)
     },
   })
 }
@@ -2192,7 +2305,8 @@ async function renameEntry(relPath: string): Promise<void> {
 async function reloadAfterMove(workspaceId: string, relPath: string): Promise<void> {
   const entry = store.workspaces.find(item => item.id === workspaceId)
   if (!entry) return
-  const absolute = `${entry.root.replaceAll('\\', '/')}/${relPath}`
+  const root = entry.root.replaceAll('\\', '/').replace(/\/+$/, '')
+  const absolute = `${root}/${relPath.replaceAll('\\', '/')}`
   if (!documents.get(absolute)) return
   const payload = await store.readDoc(workspaceId, relPath)
   if (payload) documents.load(payload)
@@ -2209,8 +2323,7 @@ function clipEntry(mode: 'cut' | 'copy', paths: string[]): void {
   const workspaceId = treeWorkspaceId()
   if (!workspaceId || !paths.length) return
   clipboard.value = { workspaceId, paths: [...paths], mode }
-  notice.value = mode === 'cut' ? t('tree.cutHint') : t('tree.copyHint')
-  window.setTimeout(() => (notice.value = null), 2200)
+  showNotice(mode === 'cut' ? t('tree.cutHint') : t('tree.copyHint'), null, 2200)
 }
 
 /** 粘贴到某目录：剪切走 move，复制走 copy；逐条执行，失败的跳过并计数 */
@@ -2236,17 +2349,21 @@ async function pasteInto(dirRelPath: string): Promise<void> {
     }
     pasted += 1
     lastName = baseNameOf(result)
+    if (clip.mode === 'cut') syncPathMoved(workspaceId, path, result)
     await reloadAfterMove(workspaceId, result)
   }
   if (clip.mode === 'cut') clipboard.value = null
   expandDirs(ancestorDirs(dirRelPath))
   if (!pasted) return
-  notice.value = failed
-    ? t('tree.pastedPartial', { done: pasted, failed })
-    : pasted === 1
-      ? t('tree.pasted', { name: lastName })
-      : t('tree.pastedMany', { count: pasted })
-  window.setTimeout(() => (notice.value = null), 2200)
+  showNotice(
+    failed
+      ? t('tree.pastedPartial', { done: pasted, failed })
+      : pasted === 1
+        ? t('tree.pasted', { name: lastName })
+        : t('tree.pastedMany', { count: pasted }),
+    null,
+    2200,
+  )
 }
 
 /** 删除：进回收站，先问一句（文档是用户手写的内容）；批量选中一次删多项 */
@@ -2271,11 +2388,13 @@ async function trashEntries(paths: string[]): Promise<void> {
     lastName = baseNameOf(path)
   }
   if (!removed) return
-  notice.value =
+  showNotice(
     removed === 1
       ? t('tree.trashed', { name: lastName })
-      : t('tree.trashedMany', { count: removed })
-  window.setTimeout(() => (notice.value = null), 2200)
+      : t('tree.trashedMany', { count: removed }),
+    null,
+    2200,
+  )
 }
 
 /** 目录树右键菜单的总入口（paths = 选区内整组或右键的单行） */
@@ -2315,8 +2434,7 @@ async function copyAbsolutePaths(paths: string[]): Promise<void> {
   const absolute = paths.map(path => `${base}/${path.replaceAll('\\', '/')}`)
   try {
     await navigator.clipboard.writeText(absolute.join('\n'))
-    notice.value = t('tree.copyHint')
-    window.setTimeout(() => (notice.value = null), 2200)
+    showNotice(t('tree.copyHint'), null, 2200)
   } catch {
     store.setError(t('error.clipboard'))
   }
@@ -2359,8 +2477,7 @@ async function copyFilesToSystemClipboardFor(
   }
   // 应用内也记上，Ctrl+V 在树里仍然可用（这里保留 cut 语义）
   clipboard.value = { workspaceId, paths: [...paths], mode }
-  notice.value = mode === 'cut' ? t('tree.cutHint') : t('tree.copyHint')
-  window.setTimeout(() => (notice.value = null), 2200)
+  showNotice(mode === 'cut' ? t('tree.cutHint') : t('tree.copyHint'), null, 2200)
 }
 
 /** 树菜单入口：目标工作区取当前树所属 */
@@ -2554,17 +2671,21 @@ async function onTreeMove(paths: string[], targetDir: string): Promise<void> {
     }
     done += 1
     lastName = baseNameOf(result)
+    syncPathMoved(workspaceId, path, result)
     await reloadAfterMove(workspaceId, result)
   }
   // 目标目录若是折叠的，移进去的东西看不见
   expandDirs([...ancestorDirs(targetDir), ...(targetDir ? [targetDir] : [])])
   if (!done) return
-  notice.value = failed
-    ? t('tree.movePartial', { done, failed })
-    : done === 1
-      ? t('tree.movedOne', { name: lastName })
-      : t('tree.movedMany', { count: done })
-  window.setTimeout(() => (notice.value = null), 2200)
+  showNotice(
+    failed
+      ? t('tree.movePartial', { done, failed })
+      : done === 1
+        ? t('tree.movedOne', { name: lastName })
+        : t('tree.movedMany', { count: done }),
+    null,
+    2200,
+  )
 }
 
 /* ---------- 分屏：分隔条拖动 ---------- */
@@ -2903,7 +3024,7 @@ function registerCommands(): void {
         }
         try {
           await navigator.clipboard.writeText(service.endpoint)
-          store.setError(t('portal.mcpCopied'))
+          showNotice(t('portal.mcpCopied'))
         } catch {
           store.setError(t('error.clipboard'))
         }
@@ -3096,13 +3217,38 @@ function toggleEditorWrap(): void {
 
 /** 插件启停代数：变化时强制重建 ReaderView（主题等插件贡献要重新装配） */
 const pluginEpoch = ref(0)
+let pluginsBooted = false
+let appliedPluginThemeSig: string | null = null
+
+function pluginThemeSignature(records: typeof plugins.records): string {
+  return records
+    .filter(r => r.enabled && !r.error && (r.contributes?.themes?.length ?? 0) > 0)
+    .map(r => {
+      const items = (r.contributes?.themes ?? [])
+        .map(item => `${item.id}:${item.appearance}:${item.tokens}:${item.title.zh}`)
+        .join(',')
+      return `${r.name}@${r.version}[${items}]`
+    })
+    .join('|')
+}
+
+async function syncPluginThemes(
+  records: typeof plugins.records,
+  bumpEpoch: boolean,
+): Promise<void> {
+  const sig = pluginThemeSignature(records)
+  if (sig === appliedPluginThemeSig) return
+  appliedPluginThemeSig = sig
+  await pluginThemes.load(records)
+  theme.dropPluginThemes(key => !pluginThemes.themes.value.some(item => item.id === key))
+  if (bumpEpoch) pluginEpoch.value += 1
+}
 
 watch(
   () => plugins.records,
   async records => {
-    await pluginThemes.load(records)
-    theme.dropPluginThemes(key => !pluginThemes.themes.value.some(item => item.id === key))
-    pluginEpoch.value += 1
+    if (!pluginsBooted) return
+    await syncPluginThemes(records, true)
   },
   { deep: true },
 )
@@ -3193,7 +3339,17 @@ function onKeydown(event: KeyboardEvent): void {
     cancelSwitcher()
     return
   }
-  if (paletteOpen.value || shortcutsOpen.value || confirmState.value.open) return
+  if (
+    paletteOpen.value ||
+    shortcutsOpen.value ||
+    confirmState.value.open ||
+    workspaceDialogOpen.value ||
+    promptState.value.open ||
+    candidateState.value.open ||
+    Boolean(updatePrompt.value)
+  ) {
+    return
+  }
 
   if (isMod(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'b') {
     // 编辑器内的 Ctrl+B 是加粗，不能被面板开关抢走
@@ -3586,6 +3742,7 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
             <div v-else-if="docMode === 'split' && currentDoc" class="split">
               <div class="split__pane" :style="{ flexBasis: `${splitRatio * 100}%` }">
                 <EditorView
+                  :key="currentDoc.absolutePath"
                   ref="editorRef"
                   :absolute-path="currentDoc?.absolutePath ?? ''"
                   mode="source"
@@ -3593,6 +3750,7 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
                   :wrap="theme.editorWrap === 'wrap'"
                   :workspace-id="activeTab?.workspaceId ?? null"
                   :doc-path="docBasePath"
+                  :asset-prefix="docAssetPrefix"
                   :initial-state="currentEditorState"
                   :restore-to-line="restoreAnchor"
                   @error="store.setError($event)"
@@ -3652,6 +3810,7 @@ onBeforeUnmount(() => disposeUpdateAvailable?.())
             />
             <EditorView
               v-else-if="currentDoc"
+              :key="currentDoc.absolutePath"
               ref="editorRef"
               :absolute-path="currentDoc?.absolutePath ?? ''"
               :mode="docMode === 'source' ? 'source' : 'live'"

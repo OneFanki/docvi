@@ -100,6 +100,9 @@ let editor: EditorHandle | null = null
 let draftTimer: number | null = null
 /** 滚动上报的 rAF 句柄：同一帧内多次滚动只报一次 */
 let scrollFrame: number | null = null
+/** 视图切换二次落位定时器 */
+let restoreTimer: number | null = null
+let disposed = false
 
 /* ---------- 可视化插入：斜杠菜单 / 选区气泡 / 表格与图片编辑器 ---------- */
 
@@ -315,14 +318,17 @@ async function importImages(files: File[], pos: number): Promise<void> {
   let caret = pos
   let inserted = 0
   for (const file of files) {
+    if (disposed || !editor) return
     try {
       const data = await fileToBase64(file)
+      if (disposed || !editor) return
       const result = await window.docvi.imageImport({
         workspaceId,
         docRelPath,
         name: file.name || `image-${Date.now()}.png`,
         data,
       })
+      if (disposed || !editor) return
       if (!result.ok) {
         emit('error', result.error.message)
         continue
@@ -331,14 +337,19 @@ async function importImages(files: File[], pos: number): Promise<void> {
       const line = `![${alt}](${result.data.relPath})`
       // 逐张插入：每张新图都落在上一次插入之后，保持拖入顺序
       const prefix = inserted === 0 && !isLineStart(caret) ? '\n' : ''
-      editor?.replaceRange(caret, caret, `${prefix}${line}\n`)
+      editor.replaceRange(caret, caret, `${prefix}${line}\n`)
       caret += prefix.length + line.length + 1
       inserted += 1
     } catch {
+      if (disposed) return
       emit('error', `图片「${file.name}」读取失败`)
     }
   }
-  if (inserted) void nextTick(() => editor?.gotoPos(caret))
+  if (inserted && !disposed) {
+    void nextTick(() => {
+      if (!disposed) editor?.gotoPos(caret)
+    })
+  }
 }
 
 function isLineStart(pos: number): boolean {
@@ -411,9 +422,14 @@ async function save(force = false): Promise<void> {
       size: result.data.size,
       text,
     })
-    // 先掐掉待落的草稿定时器，再清草稿：顺序反了会立刻又写出一份「已保存内容」的草稿
-    cancelDraftTimer()
-    await window.docvi.draftClear(current.absolutePath)
+    if (current.text === text) {
+      // 先掐掉待落的草稿定时器，再清草稿：顺序反了会立刻又写出一份「已保存内容」的草稿
+      cancelDraftTimer()
+      await window.docvi.draftClear(current.absolutePath)
+    } else if (draftTimer === null) {
+      // 保存异步期间用户继续输入了：保留新内容并确保草稿会落盘
+      scheduleDraft()
+    }
     emit('saved', { mtime: result.data.mtime, size: result.data.size, text })
   } finally {
     saving.value = false
@@ -507,9 +523,13 @@ function mountEditor(): void {
   if (restoreLine !== undefined && restoreLine !== null) {
     const line = restoreLine
     void nextTick(() => {
-      editor?.scrollToLine(line)
-      window.setTimeout(() => {
-        editor?.scrollToLine(line)
+      if (disposed || !editor) return
+      editor.scrollToLine(line)
+      if (restoreTimer !== null) window.clearTimeout(restoreTimer)
+      restoreTimer = window.setTimeout(() => {
+        restoreTimer = null
+        if (disposed || !editor) return
+        editor.scrollToLine(line)
         emit('restored')
       }, 80)
     })
@@ -531,14 +551,18 @@ function mountEditor(): void {
     draftPrompted.value = true
     const pristine = current.text === current.savedText
     if (pristine) {
-      void window.docvi.draftRead(props.absolutePath).then(result => {
+      const targetPath = props.absolutePath
+      void window.docvi.draftRead(targetPath).then(result => {
+        if (disposed || !editor) return
+        const latest = documents.get(targetPath)
+        if (!latest || latest.text !== latest.savedText) return
         if (!result.ok || !result.data) return
         const draft = result.data
         // 草稿与磁盘一致 = 没有额外信息，恢复只会制造一次无意义的重排
-        if (draft.text === current.savedText) return
-        if (draft.updatedAt <= current.mtime) return
-        documents.setText(props.absolutePath, draft.text)
-        editor?.setText(draft.text)
+        if (draft.text === latest.savedText) return
+        if (draft.updatedAt <= latest.mtime) return
+        documents.setText(targetPath, draft.text)
+        editor.setText(draft.text)
         emit('error', `已恢复上次未保存的草稿（${MOD_LABEL}+S 保存，或切回阅读丢弃）`)
       })
     }
@@ -586,7 +610,16 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  if (draftTimer !== null) window.clearTimeout(draftTimer)
+  disposed = true
+  cancelDraftTimer()
+  if (scrollFrame !== null) {
+    window.cancelAnimationFrame(scrollFrame)
+    scrollFrame = null
+  }
+  if (restoreTimer !== null) {
+    window.clearTimeout(restoreTimer)
+    restoreTimer = null
+  }
   // 监视由 App 按「当前文档」统一持有：切视图不能让编辑器把监视带走
   // 离开编辑态时落一次草稿：切回阅读或换标签都能恢复
   const current = record.value
@@ -678,6 +711,7 @@ defineExpose({
       :can-import="!!props.workspaceId"
       :workspace-id="props.workspaceId ?? null"
       :doc-rel-path="props.docPath ?? record?.relPath ?? ''"
+      :asset-prefix="props.assetPrefix ?? ''"
       @save="saveImage"
       @close="imageEditor.open = false"
     />

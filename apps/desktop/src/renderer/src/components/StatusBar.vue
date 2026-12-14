@@ -62,26 +62,17 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const themeOptions = useThemeOptions()
 const themeButton = ref<HTMLElement | null>(null)
-/** 主题下拉：开着没有 + 展开方向以按钮上沿为基线（状态栏在底部，向下没空间） */
-const themeMenu = ref<{
-  open: boolean
-  anchor: { left: number; right: number; top: number } | null
-}>({ open: false, anchor: null })
+/** 主题下拉开关（定位与点外部判定由 ThemeMenu 按 themeButton 计算） */
+const themeMenuOpen = ref(false)
 
 /** 按按钮当前的位置展开（点击与快捷键共用，避免两处各算一遍锚点） */
 function openThemeMenu(): void {
-  const button = themeButton.value
-  if (!button) return
-  const rect = button.getBoundingClientRect()
-  themeMenu.value = {
-    open: true,
-    anchor: { left: rect.left, right: rect.right, top: rect.top },
-  }
+  if (!themeButton.value) return
+  themeMenuOpen.value = true
 }
 
 function toggleThemeMenu(): void {
-  if (themeMenu.value.open) themeMenu.value = { open: false, anchor: null }
-  else openThemeMenu()
+  themeMenuOpen.value = !themeMenuOpen.value
 }
 
 defineExpose({ openThemeMenu })
@@ -496,9 +487,9 @@ onBeforeUnmount(() => {
           v-tooltip="`${t('status.chooseTheme')} (${MOD_LABEL}+Shift+L)`"
           class="status__btn status__btn--fixed status__btn--truncate"
           type="button"
-          :class="{ 'is-on': themeMenu.open }"
+          :class="{ 'is-on': themeMenuOpen }"
           :aria-label="t('status.chooseTheme')"
-          :aria-expanded="themeMenu.open"
+          :aria-expanded="themeMenuOpen"
           :aria-haspopup="'menu'"
           @click="toggleThemeMenu"
         >
@@ -542,11 +533,11 @@ onBeforeUnmount(() => {
     </div>
 
     <ThemeMenu
-      :open="themeMenu.open"
-      :anchor="themeMenu.anchor"
+      :open="themeMenuOpen"
+      :anchor="themeButton"
       :options="themeOptions"
       :current="docTheme ?? ''"
-      @close="themeMenu = { open: false, anchor: null }"
+      @close="themeMenuOpen = false"
       @select="emit('selectTheme', $event)"
     />
   </footer>

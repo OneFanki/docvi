@@ -77,3 +77,14 @@ test('空路径与空分享表都给 null，不抛异常', () => {
   assert.equal(findShareForDoc([], 'C:/Docs/a.md'), null)
   assert.equal(findShareForDoc([file('s1', 'C:/Docs/a.md')], ''), null)
 })
+
+test('多个祖先目录同时被分享时，无论顺序如何都取最深的那个', () => {
+  const shallow = dir('s-root', 'C:/Docs')
+  const deep = dir('s-sub', 'C:/Docs/guide/api')
+  const mid = dir('s-mid', 'C:/Docs/guide')
+  const target = 'C:/Docs/guide/api/ref.md'
+
+  assert.equal(findShareForDoc([shallow, mid, deep], target)?.share.id, 's-sub')
+  assert.equal(findShareForDoc([deep, shallow, mid], target)?.share.id, 's-sub')
+  assert.equal(findShareForDoc([mid, deep, shallow], target)?.share.id, 's-sub')
+})

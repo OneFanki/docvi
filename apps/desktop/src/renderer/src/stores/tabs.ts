@@ -455,20 +455,20 @@ export const useTabsStore = defineStore('tabs', () => {
       return { tab: existing, evicted: [] }
     }
 
-    const room = makeRoom()
-    if (!room.allowed) return { tab: null, rejected: room.rejected, evicted: room.evicted }
-
     if (!options.pin) {
-      // 复用激活中的预览标签：同一个标签换内容，标签条不增长
+      // 复用激活中的预览标签：同一个标签换内容，标签条不增长（不必先腾位置）
       const reusable = tabs.value.find(tab => tab.preview && tab.id === activeId.value)
       if (reusable && reusable.workspaceId === workspace.id) {
         reusable.history = [ref]
         reusable.historyIndex = 0
         reusable.scopeLabel = workspace.name
         activate(reusable.id)
-        return { tab: reusable, evicted: room.evicted }
+        return { tab: reusable, evicted: [] }
       }
     }
+
+    const room = makeRoom()
+    if (!room.allowed) return { tab: null, rejected: room.rejected, evicted: room.evicted }
 
     const tab: TabRecord = {
       id: newId(),
@@ -680,6 +680,12 @@ export const useTabsStore = defineStore('tabs', () => {
 
   // 会话持久化：600ms 防抖写 session.json（滚动位置变化很频繁，不能每次都写盘）
   let saveTimer: ReturnType<typeof setTimeout> | null = null
+  function flushSessionSave(): void {
+    if (!saveTimer) return
+    clearTimeout(saveTimer)
+    saveTimer = null
+    void window.docvi.sessionWrite(serialize())
+  }
   watch(
     [tabs, activeId, mru],
     () => {
@@ -691,6 +697,9 @@ export const useTabsStore = defineStore('tabs', () => {
     },
     { deep: true },
   )
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('beforeunload', flushSessionSave)
+  }
 
   /** 启动时用 session.json 覆盖（localStorage 迁移只在没有会话文件时生效） */
   function hydrate(raw: unknown): void {
@@ -708,17 +717,29 @@ export const useTabsStore = defineStore('tabs', () => {
    * 也留着一条死链接。key 由绝对路径与 relPath 派生，所以一并重算。
    */
   function replacePath(workspaceId: string, fromRel: string, toRel: string): void {
+    const from = fromRel.replaceAll('\\', '/').replace(/\/+$/, '')
+    const to = toRel.replaceAll('\\', '/').replace(/\/+$/, '')
+    if (!from || from === to) return
+    const prefix = `${from}/`
     for (const tab of tabs.value) {
       if (tab.workspaceId !== workspaceId) continue
       for (const ref of tab.history) {
-        if (ref.relPath !== fromRel) continue
+        let nextRel: string | null = null
+        if (ref.relPath === from) {
+          nextRel = to
+        } else if (ref.relPath.startsWith(prefix)) {
+          nextRel = `${to}/${ref.relPath.slice(prefix.length)}`
+        }
+        if (nextRel === null) continue
+        const oldRel = ref.relPath
         const absolute = ref.absolutePath.replaceAll('\\', '/')
-        const suffix = `/${fromRel}`.toLowerCase()
-        const base = absolute.toLowerCase().endsWith(suffix)
-          ? absolute.slice(0, absolute.length - fromRel.length)
-          : ''
-        ref.relPath = toRel
-        ref.key = docKeyOf(workspaceId, base ? `${base}${toRel}` : absolute, toRel)
+        const suffix = `/${oldRel}`.toLowerCase()
+        const nextAbs = absolute.toLowerCase().endsWith(suffix)
+          ? `${absolute.slice(0, absolute.length - oldRel.length)}${nextRel}`
+          : absolute
+        ref.relPath = nextRel
+        ref.absolutePath = nextAbs
+        ref.key = docKeyOf(workspaceId, nextAbs, nextRel)
       }
     }
   }
@@ -730,12 +751,29 @@ export const useTabsStore = defineStore('tabs', () => {
    * 而不是留下一个打开着「文件不存在」的标签。
    */
   function dropPath(workspaceId: string, relPath: string): void {
+    const target = relPath.replaceAll('\\', '/').replace(/\/+$/, '')
+    if (!target) return
+    const prefix = `${target}/`
+    const matches = (ref: DocRef): boolean =>
+      ref.relPath === target || ref.relPath.startsWith(prefix)
+
     for (const tab of tabs.value) {
       if (tab.workspaceId !== workspaceId) continue
-      const before = tab.history.length
-      tab.history = tab.history.filter(ref => ref.relPath !== relPath)
-      if (tab.history.length === before) continue
-      tab.historyIndex = Math.min(tab.historyIndex, tab.history.length - 1)
+      let removedAtOrBefore = 0
+      const kept: DocRef[] = []
+      for (let i = 0; i < tab.history.length; i += 1) {
+        const ref = tab.history[i]!
+        if (matches(ref)) {
+          if (i <= tab.historyIndex) removedAtOrBefore += 1
+        } else {
+          kept.push(ref)
+        }
+      }
+      if (kept.length === tab.history.length) continue
+      tab.history = kept
+      tab.historyIndex = kept.length
+        ? Math.min(Math.max(0, tab.historyIndex - removedAtOrBefore), kept.length - 1)
+        : -1
       if (!tab.history.length) {
         const next = mru.value.find(id => tabs.value.some(item => item.id === id && item !== tab))
         if (next) activate(next)

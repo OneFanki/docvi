@@ -104,6 +104,15 @@ export function useSearchIndex() {
       if (message.id !== awaited) return
       state.hits = message.hits
     }
+    worker.onerror = (event: ErrorEvent) => {
+      state.indexing = false
+      state.error = event.message || 'Search worker failed'
+      worker?.terminate()
+      worker = null
+      indexed.clear()
+      state.indexedWorkspaces = 0
+      state.ready = false
+    }
     return worker
   }
 
@@ -121,8 +130,13 @@ export function useSearchIndex() {
   async function indexOne(workspaceId: string, task: TaskHandle | null): Promise<void> {
     if (indexed.has(workspaceId)) return
     if (task?.isCancelled()) return
+    const seqAtStart = refreshSeq.get(workspaceId) ?? 0
     state.indexing = true
     const result = await window.docvi.searchCorpus(workspaceId)
+    if ((refreshSeq.get(workspaceId) ?? 0) !== seqAtStart) {
+      state.indexing = false
+      return
+    }
     if (!result.ok) {
       state.error = result.error.message
       state.indexing = false
@@ -157,14 +171,15 @@ export function useSearchIndex() {
   function runQueue(): Promise<void> {
     if (running) return running
     running = (async () => {
-      const total = queue.length
       let done = 0
+      const totalNow = (): number => done + queue.length
+      const initialTotal = totalNow()
       const task = startTask(
         {
           key: 'search-index',
           label: labelOf('indexing'),
-          ratio: total ? 0 : null,
-          detail: total ? `${0}/${total}` : undefined,
+          ratio: initialTotal ? 0 : null,
+          detail: initialTotal ? `0/${initialTotal}` : undefined,
         },
         { cancellable: true },
       )
@@ -175,6 +190,7 @@ export function useSearchIndex() {
           if (!next) break
           await indexOne(next, task)
           done += 1
+          const total = totalNow()
           task.update({
             ratio: total ? done / total : null,
             detail: `${done}/${total}`,
@@ -280,10 +296,18 @@ export function useSearchIndex() {
    * 但摘掉才是「作废」的语义，也顺手释放正文。
    */
   function invalidate(workspaceId: string): void {
-    if (!indexed.delete(workspaceId)) return
+    const pendingTimer = reindexTimers.get(workspaceId)
+    if (pendingTimer) {
+      clearTimeout(pendingTimer)
+      reindexTimers.delete(workspaceId)
+    }
+    queue = queue.filter(id => id !== workspaceId)
+    refreshSeq.set(workspaceId, (refreshSeq.get(workspaceId) ?? 0) + 1)
+    indexed.delete(workspaceId)
     state.indexedWorkspaces = indexed.size
     setFilenameOnly(workspaceId, false)
-    ensureWorker().postMessage({ type: 'drop', workspaceId })
+    if (state.scope === workspaceId) state.scope = null
+    worker?.postMessage({ type: 'drop', workspaceId })
   }
 
   /**

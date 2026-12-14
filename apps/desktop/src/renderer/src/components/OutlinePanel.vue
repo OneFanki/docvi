@@ -17,9 +17,15 @@ const props = defineProps<{
 
 const activeId = ref<string | null>(null)
 let observer: IntersectionObserver | null = null
+let rafId: number | null = null
+let disposed = false
 const visible = new Map<string, boolean>()
 
 function disconnect(): void {
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId)
+    rafId = null
+  }
   observer?.disconnect()
   observer = null
   visible.clear()
@@ -48,16 +54,26 @@ function connect(): void {
 
 watch(
   () => [props.entries, props.scrollSelector],
-  async () => {
+  () => {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId)
+      rafId = null
+    }
     // 等 DOM 插入完成再观察：标题节点由 v-html 生成
-    await new Promise(resolve => requestAnimationFrame(resolve))
-    connect()
-    activeId.value = props.entries[0]?.id ?? null
+    rafId = requestAnimationFrame(() => {
+      rafId = null
+      if (disposed) return
+      connect()
+      activeId.value = props.entries[0]?.id ?? null
+    })
   },
   { immediate: true },
 )
 
-onBeforeUnmount(disconnect)
+onBeforeUnmount(() => {
+  disposed = true
+  disconnect()
+})
 
 const hasEntries = computed(() => props.entries.length >= 2)
 

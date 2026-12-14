@@ -47,8 +47,10 @@ watch(
   async open => {
     if (!open) return
     await nextTick()
-    // 焦点落到当前工作区那一行：键盘用户开窗后直接回车就是「保持现状并关闭」前的落脚点
-    panel.value?.querySelector<HTMLElement>('[data-current="true"]')?.focus()
+    // 焦点落到当前工作区按钮（兜底到面板本身）：键盘用户开窗后按 Esc 能立刻关闭
+    const target =
+      panel.value?.querySelector<HTMLElement>('[data-current="true"] button') ?? panel.value
+    target?.focus()
   },
 )
 
@@ -73,7 +75,14 @@ function pick(id: string): void {
 <template>
   <Teleport to="body">
     <div v-if="open" class="overlay" @mousedown.self="emit('close')" @keydown="onKeydown">
-      <div ref="panel" class="wsdialog" role="dialog" aria-modal="true" aria-labelledby="ws-title">
+      <div
+        ref="panel"
+        class="wsdialog"
+        tabindex="-1"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ws-title"
+      >
         <div class="wsdialog__head">
           <h2 id="ws-title" class="wsdialog__title">{{ t('ws.dialog.title') }}</h2>
           <button
@@ -172,6 +181,7 @@ function pick(id: string): void {
   border-radius: var(--dv-ui-radius-md);
   background: var(--dv-ui-surface-2);
   box-shadow: var(--dv-ui-shadow-2);
+  outline: none;
 }
 
 .wsdialog__head {

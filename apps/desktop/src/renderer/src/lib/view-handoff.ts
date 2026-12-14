@@ -103,6 +103,11 @@ export function peekAnchor(handoff: ViewHandoff, path: string): number | null {
   return anchorLineOf(handoff, path)
 }
 
+/** 统一路径键（正斜杠 + 小写）：避免 Windows 盘符大小写或斜杠差异导致查不到快照 */
+function stateKeyOf(absolutePath: string): string {
+  return absolutePath.replaceAll('\\', '/').toLowerCase()
+}
+
 /**
  * 保存编辑器状态。
  *
@@ -111,12 +116,13 @@ export function peekAnchor(handoff: ViewHandoff, path: string): number | null {
  */
 export function rememberState(handoff: ViewHandoff, absolutePath: string, state: unknown): void {
   if (!absolutePath || !state) return
-  handoff.editorStates.set(absolutePath, state)
+  handoff.editorStates.set(stateKeyOf(absolutePath), state)
 }
 
 /** 取某文档的编辑器状态（没有则 null） */
 export function stateOf(handoff: ViewHandoff, absolutePath: string): unknown | null {
-  return handoff.editorStates.get(absolutePath) ?? null
+  if (!absolutePath) return null
+  return handoff.editorStates.get(stateKeyOf(absolutePath)) ?? null
 }
 
 /**
@@ -130,11 +136,53 @@ export function stateOf(handoff: ViewHandoff, absolutePath: string): unknown | n
  */
 export function invalidateState(handoff: ViewHandoff, absolutePath: string): void {
   if (!absolutePath) return
-  handoff.editorStates.delete(absolutePath)
+  handoff.editorStates.delete(stateKeyOf(absolutePath))
+}
+
+/** 文件或目录重命名 / 移动后，迁移对应的编辑器快照与锚点归属 */
+export function renameDocument(handoff: ViewHandoff, oldAbs: string, newAbs: string): void {
+  const fromKey = stateKeyOf(oldAbs)
+  const toKey = stateKeyOf(newAbs)
+  if (!fromKey || !toKey || fromKey === toKey) return
+  const existing = handoff.editorStates.get(fromKey)
+  if (existing !== undefined) {
+    handoff.editorStates.delete(fromKey)
+    handoff.editorStates.set(toKey, existing)
+  } else {
+    const fromPrefix = `${fromKey.replace(/\/+$/, '')}/`
+    const toPrefix = `${toKey.replace(/\/+$/, '')}/`
+    const moved: Array<[string, string, unknown]> = []
+    for (const [key, value] of handoff.editorStates) {
+      if (!key.startsWith(fromPrefix)) continue
+      moved.push([key, `${toPrefix}${key.slice(fromPrefix.length)}`, value])
+    }
+    for (const [oldK, newK, value] of moved) {
+      handoff.editorStates.delete(oldK)
+      handoff.editorStates.set(newK, value)
+    }
+  }
+  if (handoff.anchor) {
+    if (sameDocumentPath(handoff.anchor.path, oldAbs)) {
+      handoff.anchor = { ...handoff.anchor, path: newAbs }
+    } else {
+      const anchorKey = stateKeyOf(handoff.anchor.path)
+      const fromPrefix = `${fromKey.replace(/\/+$/, '')}/`
+      if (anchorKey.startsWith(fromPrefix)) {
+        const tail = handoff.anchor.path.replaceAll('\\', '/').slice(fromPrefix.length)
+        handoff.anchor = {
+          ...handoff.anchor,
+          path: `${newAbs.replaceAll('\\', '/').replace(/\/+$/, '')}/${tail}`,
+        }
+      }
+    }
+  }
 }
 
 /** 关闭标签时释放（撤销栈没有跨会话保留的价值，留着只是内存泄漏） */
 export function forgetDocument(handoff: ViewHandoff, absolutePath: string): void {
-  handoff.editorStates.delete(absolutePath)
-  handoff.anchor = null
+  if (!absolutePath) return
+  handoff.editorStates.delete(stateKeyOf(absolutePath))
+  if (handoff.anchor && sameDocumentPath(handoff.anchor.path, absolutePath)) {
+    handoff.anchor = null
+  }
 }

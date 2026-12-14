@@ -69,30 +69,36 @@ export async function openHtmlInSandbox(options: {
   }
 
   let settled = false
+  let retryTimer: number | null = null
   const onMessage = (event: MessageEvent): void => {
     const data = event.data as
       { channel?: string; token?: string; type?: string } | null | undefined
     if (!data || data.channel !== CHANNEL || data.token !== token) return
     if (data.type !== 'mounted') return
     if (event.source && event.source !== win) return
-    settled = true
     cleanup()
   }
   const cleanup = (): void => {
+    settled = true
     window.removeEventListener('message', onMessage)
     window.clearTimeout(timer)
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer)
+      retryTimer = null
+    }
   }
   const timer = window.setTimeout(cleanup, DELIVERY_TIMEOUT)
   window.addEventListener('message', onMessage)
 
   // 与插件侧同一策略：反复投递直到回执，避免沙箱页尚未安装监听时丢消息
   const tick = (): void => {
+    retryTimer = null
     if (settled || win.closed) {
       if (!settled) cleanup()
       return
     }
     win.postMessage({ channel: CHANNEL, token, type: 'html', html, title: options.title }, '*')
-    window.setTimeout(tick, RETRY_INTERVAL)
+    retryTimer = window.setTimeout(tick, RETRY_INTERVAL)
   }
   tick()
 

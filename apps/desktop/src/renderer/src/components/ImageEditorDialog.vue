@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { FolderOpen, ImagePlus, Link2, Trash2, Upload, X } from 'lucide-vue-next'
 
 import { parseImage, serializeImage, type ImageModel } from '@docvi/editor'
+import { toRootRelative } from '@docvi/renderer-core'
 
 /**
  * 图片块的可视化编辑器。
@@ -26,6 +27,8 @@ const props = defineProps<{
   workspaceId?: string | null
   /** 文档在内容根内的相对路径：素材落在文档同级 `assets/` */
   docRelPath?: string | null
+  /** 资产前缀：用于把刚选入/拖入的相对路径立刻解析成可预览地址 */
+  assetPrefix?: string
 }>()
 
 const emit = defineEmits<{
@@ -44,7 +47,15 @@ const altInput = ref<HTMLInputElement | null>(null)
 const previewSrc = computed(() => {
   const src = draft.value.src.trim()
   if (!src) return null
-  if (/^(https?:|data:|docvi:|\/\/|\/)/.test(src)) return src
+  if (/^(https?:|data:|docvi:|\/\/)/.test(src)) return src
+  const prefix = (props.assetPrefix ?? '').replace(/\/$/, '')
+  if (prefix) {
+    const docPath = props.docRelPath ?? ''
+    const baseDir = docPath.includes('/') ? docPath.slice(0, docPath.lastIndexOf('/')) : ''
+    const normalized = toRootRelative(src, baseDir)
+    return `${prefix}${normalized}`
+  }
+  if (src.startsWith('/')) return src
   return props.preview ?? null
 })
 

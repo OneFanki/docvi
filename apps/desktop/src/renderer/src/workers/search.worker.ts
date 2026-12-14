@@ -113,6 +113,7 @@ function replaceWorkspace(workspaceId: string, docs: Array<{ path: string; text:
     })
   }
   owned.set(workspaceId, ids)
+  if (mini.dirtFactor > 0.25) mini.vacuum()
 }
 
 /**

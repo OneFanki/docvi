@@ -328,7 +328,7 @@ export async function buildExportHtml(options: ExportHtmlOptions): Promise<strin
 <!-- data-theme 决定整份产物的底色/正文/代码配色。它必须与离屏渲染时套的那层
      一致（renderTheme）：mermaid 等把颜色烘焙进 SVG 的块，事后改这里不会重画。
      data-mono-latin 只在关闭时写出——属性缺失即开启，与设置项默认一致 -->
-<html lang="${escapeHtml(options.locale)}" data-theme="${escapeHtml(options.renderTheme)}"${
+<html lang="${escapeHtml(options.locale)}" data-theme="${escapeHtml(options.renderTheme)}" data-appearance="${escapeHtml(options.renderAppearance)}"${
       options.renderMonoLatin ? '' : ' data-mono-latin="off"'
     }>
 <head>

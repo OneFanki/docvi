@@ -175,3 +175,70 @@ test('setScroll 拒绝负数源行（-1 是「读不到」的哨兵，不是坐�
   assert.equal(tabs.activeDoc.topLine, 64, '未知源行不能覆盖已知值')
   assert.equal(tabs.activeDoc.layoutKey, 'k', '空签名同样不能覆盖')
 })
+
+/* ---------- 预览复用与上限 / 路径重命名与删除 ---------- */
+
+test('达到 maxTabs 上限时，单击同工作区文档仍复用当前预览标签，不触发淘汰或拒绝', () => {
+  const tabs = freshStore()
+  tabs.setPreferences({
+    maxTabs: 2,
+    overflow: 'reject',
+    layout: 'single',
+    overflowX: 'scroll',
+    maxWidth: 200,
+  })
+  tabs.openDoc(WS, docRef('ws1', 'a.md'), { pin: true })
+  tabs.openDoc(WS, docRef('ws1', 'b.md'))
+  assert.equal(tabs.tabs.length, 2)
+
+  const res = tabs.openDoc(WS, docRef('ws1', 'c.md'))
+  assert.ok(res.tab, '复用预览标签不增加数量，不应被上限拒绝')
+  assert.equal(res.evicted?.length ?? 0, 0)
+  assert.equal(tabs.tabs.length, 2)
+  assert.equal(tabs.activeDoc.relPath, 'c.md')
+})
+
+test('replacePath 同时更新 relPath、absolutePath、key，并支持目录前缀改名', () => {
+  const tabs = freshStore()
+  tabs.openDoc(WS, docRef('ws1', 'guide/a.md'), { pin: true })
+  tabs.navigate(tabs.activeId, docRef('ws1', 'guide/sub/b.md'))
+  tabs.navigate(tabs.activeId, docRef('ws1', 'guide-2/c.md'))
+
+  // 单文件改名
+  tabs.replacePath('ws1', 'guide/a.md', 'guide/intro.md')
+  const first = tabs.activeTab.history[0]
+  assert.equal(first.relPath, 'guide/intro.md')
+  assert.equal(first.absolutePath, '/ws/ws1/guide/intro.md')
+  assert.equal(first.key, 'workspace:ws1:guide/intro.md')
+
+  // 目录移动：命中 guide/*，不误伤 guide-2/*
+  tabs.replacePath('ws1', 'guide', 'docs/guide')
+  assert.equal(tabs.activeTab.history[0].relPath, 'docs/guide/intro.md')
+  assert.equal(tabs.activeTab.history[0].absolutePath, '/ws/ws1/docs/guide/intro.md')
+  assert.equal(tabs.activeTab.history[1].relPath, 'docs/guide/sub/b.md')
+  assert.equal(tabs.activeTab.history[1].absolutePath, '/ws/ws1/docs/guide/sub/b.md')
+  assert.equal(tabs.activeTab.history[2].relPath, 'guide-2/c.md')
+})
+
+test('dropPath 支持目录前缀，并在删除当前项之前的历史时正确校准 historyIndex', () => {
+  const tabs = freshStore()
+  tabs.openDoc(WS, docRef('ws1', 'old/a.md'), { pin: true })
+  tabs.navigate(tabs.activeId, docRef('ws1', 'old/sub/b.md'))
+  tabs.navigate(tabs.activeId, docRef('ws1', 'keep/c.md'))
+  tabs.navigate(tabs.activeId, docRef('ws1', 'keep/d.md'))
+  // 退回到 keep/c.md（index = 2）
+  tabs.step(tabs.activeId, -1)
+  assert.equal(tabs.activeDoc.relPath, 'keep/c.md')
+
+  // 删除 old 目录：移除 index 0 和 1，当前仍应停在 keep/c.md（新 index = 0）
+  tabs.dropPath('ws1', 'old')
+  assert.equal(tabs.activeTab.history.length, 2)
+  assert.equal(tabs.activeTab.historyIndex, 0)
+  assert.equal(tabs.activeDoc.relPath, 'keep/c.md')
+
+  // 删除当前项 keep/c.md（index = 0）：应落到剩余首项 keep/d.md
+  tabs.dropPath('ws1', 'keep/c.md')
+  assert.equal(tabs.activeTab.history.length, 1)
+  assert.equal(tabs.activeTab.historyIndex, 0)
+  assert.equal(tabs.activeDoc.relPath, 'keep/d.md')
+})
