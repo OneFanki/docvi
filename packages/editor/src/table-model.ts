@@ -16,19 +16,26 @@ export interface TableModel {
   rows: string[][]
 }
 
+/** 统计 `index` 之前连续反斜杠数量：奇数表示该位置字符已被转义 */
+function trailingBackslashes(text: string, index: number): number {
+  let count = 0
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i -= 1) count += 1
+  return count
+}
+
 /** 拆一行表格：按未转义的 `|` 切分，保留单元格内的 `\|` 原样 */
 function splitRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
+  let trimmed = line.trim()
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1)
+  // 只有未转义的行尾 `|` 才是外框竖线；`\|` 属于最后一个单元格的内容，不能剥掉
+  if (trimmed.endsWith('|') && trailingBackslashes(trimmed, trimmed.length - 1) % 2 === 0) {
+    trimmed = trimmed.slice(0, -1)
+  }
   const cells: string[] = []
   let current = ''
   for (let i = 0; i < trimmed.length; i += 1) {
     const char = trimmed[i]
-    if (char === '\\' && trimmed[i + 1] === '|') {
-      current += '\\|'
-      i += 1
-      continue
-    }
-    if (char === '|') {
+    if (char === '|' && trailingBackslashes(trimmed, i) % 2 === 0) {
       cells.push(current.trim())
       current = ''
       continue
@@ -90,9 +97,11 @@ function alignMark(align: CellAlign): string {
 }
 
 function escapeCell(text: string): string {
-  // 单元格里的裸 `|` 会把列切开；只转义未转义的竖线，换行压成空格
+  // 单元格里的未转义 `|` 会把列切开：按前导反斜杠奇偶判定是否已转义（`\\|` 是字面反斜杠 + 裸竖线，必须转义），换行压成空格
   return text
-    .replace(/(?<!\\)\|/g, '\\|')
+    .replace(/(\\*)(\|)/g, (_match, slashes: string, pipe: string) =>
+      slashes.length % 2 === 0 ? `${slashes}\\${pipe}` : `${slashes}${pipe}`,
+    )
     .replace(/\r?\n/g, ' ')
     .trim()
 }

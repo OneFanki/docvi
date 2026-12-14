@@ -74,3 +74,29 @@ test('data URL 原样保留（容器读者面无可写工作区时的降级方�
   assert.equal(parseImage(`![a](${src})`)?.src, src)
   assert.equal(serializeImage({ alt: 'a', src, title: '' }), `![a](${src})`)
 })
+
+test('标题中的转义双引号可正常解析并稳定往返', () => {
+  const parsed = parseImage('![图](x.png "say \\"hi\\"")')
+  assert.deepEqual(parsed, { alt: '图', src: 'x.png', title: 'say "hi"' })
+  const serialized = serializeImage(parsed)
+  assert.equal(serialized, '![图](x.png "say \\"hi\\"")')
+  assert.deepEqual(parseImage(serialized), parsed)
+})
+
+test('无尖括号路径中的配对括号可正常解析，不配对括号被拒绝', () => {
+  const wiki = parseImage('![diagram](https://en.wikipedia.org/wiki/Foo_(bar).png)')
+  assert.deepEqual(wiki, {
+    alt: 'diagram',
+    src: 'https://en.wikipedia.org/wiki/Foo_(bar).png',
+    title: '',
+  })
+
+  const nested = parseImage('![img](assets/pic_(1)_(2).png "cap \\"1\\"")')
+  assert.deepEqual(nested, {
+    alt: 'img',
+    src: 'assets/pic_(1)_(2).png',
+    title: 'cap "1"',
+  })
+
+  assert.equal(parseImage('![img](assets/foo_(bar.png)'), null)
+})

@@ -199,3 +199,28 @@ test('插入列的往返：序列化后仍是矩形表格', () => {
   assert.equal(parsed.rows.length, 3)
   assert.ok(parsed.rows.every(row => row.length === 3))
 })
+
+test('splitRow 保留行尾转义竖线 \\|，而偶数反斜杠后的外框竖线正常剥离', () => {
+  const escapedTail = parseTable('a | b\n--- | ---\n1 | x\\|')
+  assert.ok(escapedTail)
+  assert.deepEqual(escapedTail.rows, [['1', 'x\\|']])
+
+  const literalSlashTail = parseTable('| a | b |\n| --- | --- |\n| 1 | x\\\\|')
+  assert.ok(literalSlashTail)
+  assert.deepEqual(literalSlashTail.rows, [['1', 'x\\\\']])
+})
+
+test('escapeCell 按反斜杠奇偶转义 \\\\|，防止序列化后多出一列', () => {
+  const text = serializeTable({
+    header: ['a'],
+    align: [null],
+    rows: [['x\\\\|y']],
+  })
+  assert.ok(text.includes('x\\\\\\|y'), `应把偶数反斜杠后的 | 转义：${text}`)
+  const parsed = parseTable(text)
+  assert.ok(parsed)
+  assert.equal(parsed.header.length, 1)
+  assert.deepEqual(parsed.rows, [['x\\\\\\|y']])
+  // 再次序列化保持幂等
+  assert.equal(serializeTable(parsed), text)
+})

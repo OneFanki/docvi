@@ -89,6 +89,23 @@ function coordsAt(view: EditorView, pos: number): SlashState['rect'] {
  * 只读视口范围内的语法树（`syntaxTree`）就够：选区永远在视口内，为它触发
  * 全文解析得不偿失。
  */
+function insideCode(view: EditorView, pos: number): boolean {
+  let node = syntaxTree(view.state).resolveInner(pos, -1)
+  while (node) {
+    if (
+      node.name === 'FencedCode' ||
+      node.name === 'CodeBlock' ||
+      node.name === 'InlineCode' ||
+      node.name === 'CodeText'
+    ) {
+      return true
+    }
+    if (!node.parent) break
+    node = node.parent
+  }
+  return false
+}
+
 function marksAt(view: EditorView, pos: number): SelectionMarks {
   const marks: SelectionMarks = { ...NO_MARKS }
   const { state } = view
@@ -100,7 +117,7 @@ function marksAt(view: EditorView, pos: number): SelectionMarks {
   else if (/^\s*\d+[.)]\s+/.test(line.text)) marks.ordered = true
   if (/^\s*>\s?/.test(line.text)) marks.quote = true
 
-  let node = syntaxTree(state).resolveInner(pos, -1)
+  let node = syntaxTree(state).resolveInner(pos, pos === line.from ? 1 : -1)
   while (node) {
     switch (node.name) {
       case 'StrongEmphasis':
@@ -147,11 +164,13 @@ function marksAt(view: EditorView, pos: number): SelectionMarks {
 export function contextReporter(callbacks: ContextCallbacks): Extension {
   const run = (view: EditorView): void => {
     const { state } = view
-    const head = state.selection.main.head
+    const focused = view.hasFocus
+    const range = state.selection.main
+    const head = range.head
     const line = state.doc.lineAt(head)
     const before = line.text.slice(0, head - line.from)
 
-    const match = SLASH_RE.exec(before)
+    const match = focused && range.empty && !insideCode(view, head) ? SLASH_RE.exec(before) : null
     if (match) {
       // 替换区间从**斜杠本身**开始，不能带上行首缩进——否则缩进会被菜单结果吃掉
       const slashStart = head - (match[1]?.length ?? 0) - 1
@@ -165,8 +184,6 @@ export function contextReporter(callbacks: ContextCallbacks): Extension {
       callbacks.onSlash(null)
     }
 
-    const focused = view.hasFocus
-    const range = state.selection.main
     const marks = marksAt(view, range.from)
     if (range.empty) {
       callbacks.onSelection({

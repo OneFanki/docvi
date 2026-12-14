@@ -120,7 +120,14 @@ export function headingBadge(): Extension {
           this.hideBadge()
           return
         }
-        // 同一行不用重算 DOM，但滚轮/布局变化后坐标可能变，位置每次刷新。
+        // 已显示在同一标题行且级别不变时直接返回（滚动/文档改动会先 hideBadge）
+        if (
+          this.lineFrom === line.from &&
+          this.level === level &&
+          this.badge.classList.contains('is-visible')
+        ) {
+          return
+        }
         // 先上 is-visible 再定位：display:none 时 offsetWidth 恒为 0，
         // 会落到兜底宽度上，徽标与文字的间距随之偏大。
         this.lineFrom = line.from
@@ -236,9 +243,9 @@ export function headingBadge(): Extension {
         if (this.lineFrom < 0 || this.lineFrom > this.view.state.doc.length) return
         const view = this.view
         const line = view.state.doc.lineAt(this.lineFrom)
-        // 允许最多 3 个前导空格（Markdown 的缩进标题）：替换时保留缩进，
+        // 允许最多 3 个前导空格（Markdown 的缩进标题）及空标题（`##`）：替换时保留缩进，
         // 只改 `#` 前缀本身，否则缩进会被吃掉、层级关系跟着变
-        const prefix = /^([ \t]{0,3})(#{1,6}[ \t]+)/.exec(line.text)
+        const prefix = /^([ \t]{0,3})(#{1,6}(?:[ \t]+|$))/.exec(line.text)
         const indent = prefix?.[1] ?? ''
         const prefixFrom = line.from
         const prefixTo = line.from + (prefix ? prefix[0].length : 0)
@@ -313,6 +320,7 @@ export function headingBadge(): Extension {
       }
 
       hideBadge(): void {
+        this.closeMenu()
         this.badge.classList.remove('is-visible')
         this.lineFrom = -1
       }

@@ -1,13 +1,6 @@
 import { ensureSyntaxTree, syntaxTree } from '@codemirror/language'
 import { StateEffect, StateField, type EditorState, type Extension } from '@codemirror/state'
-import {
-  Decoration,
-  EditorView,
-  ViewPlugin,
-  WidgetType,
-  type DecorationSet,
-  type ViewUpdate,
-} from '@codemirror/view'
+import { Decoration, EditorView, WidgetType, type DecorationSet } from '@codemirror/view'
 import { renderMarkdown, readFrontmatter } from '@docvi/renderer-core'
 
 /**
@@ -56,6 +49,45 @@ export interface LivePreviewOptions {
 
 /* ---------- 块级 Widget：复用同一条渲染管线 ---------- */
 
+interface BlockEditState {
+  from: number
+  to: number
+  source: string
+  onEdit: (payload: { from: number; to: number; source: string }) => void
+}
+
+interface BlockWidgetDom extends HTMLElement {
+  __cleanup?: () => void
+  __tableEdit?: BlockEditState | null
+  __imageEdit?: BlockEditState | null
+}
+
+/**
+ * 在块 DOM 被复用（上方输入导致偏移平移、eq 返回 true 跳过重建）时，
+ * 优先按 `posAtDOM` 结合不变的块长度解析当前最新区间，避免点击编辑时拿到旧偏移。
+ */
+function resolveBlockRange(
+  view: EditorView,
+  dom: HTMLElement,
+  fallbackFrom: number,
+  fallbackTo: number,
+  source: string,
+): { from: number; to: number } {
+  const len = Math.max(0, fallbackTo - fallbackFrom)
+  try {
+    const pos = view.posAtDOM(dom, 0)
+    if (pos >= 0 && pos + len <= view.state.doc.length) {
+      const candidate = view.state.doc.sliceString(pos, pos + len)
+      if (!source || candidate.includes(source)) {
+        return { from: pos, to: pos + len }
+      }
+    }
+  } catch {
+    // 离屏或刚卸载节点上 posAtDOM 可能抛错，回退到已记录区间
+  }
+  return { from: fallbackFrom, to: fallbackTo }
+}
+
 /**
  * 通用「把一段源码渲染成 HTML」的块 Widget。
  *
@@ -95,22 +127,53 @@ class RenderedBlockWidget extends WidgetType {
     this.assetPrefix = assetPrefix
   }
 
-  /** kind + 内容指纹：内容没变就不重建 DOM（否则每次滚动都重建 → 闪烁 + 泄漏） */
+  /**
+   * kind + 内容指纹 + 可编辑性：绝不比较 `from/to` 偏移——在表格/图片上方敲字时
+   * 偏移会平移，比较偏移会让每次按键都销毁并重建整块 DOM（闪烁 + 重复高亮/渲染）。
+   */
   override eq(other: RenderedBlockWidget): boolean {
     return (
       other.fingerprint === this.fingerprint &&
       other.kind === this.kind &&
-      other.tableEdit?.from === this.tableEdit?.from &&
-      other.tableEdit?.to === this.tableEdit?.to &&
-      other.imageEdit?.from === this.imageEdit?.from &&
-      other.imageEdit?.to === this.imageEdit?.to
+      Boolean(other.tableEdit) === Boolean(this.tableEdit) &&
+      Boolean(other.imageEdit) === Boolean(this.imageEdit)
     )
   }
 
-  override toDOM(): HTMLElement {
-    const wrapper = document.createElement('div')
+  /** 就地更新表格/图片坐标，无需销毁重建块 DOM */
+  override updateDOM(dom: HTMLElement): boolean {
+    const blockDom = dom as BlockWidgetDom
+    if (
+      dom.dataset.kind !== this.kind ||
+      dom.dataset.fingerprint !== this.fingerprint ||
+      Boolean(blockDom.__tableEdit) !== Boolean(this.tableEdit) ||
+      Boolean(blockDom.__imageEdit) !== Boolean(this.imageEdit)
+    ) {
+      return false
+    }
+    if (this.tableEdit && blockDom.__tableEdit) {
+      blockDom.__tableEdit.from = this.tableEdit.from
+      blockDom.__tableEdit.to = this.tableEdit.to
+      blockDom.__tableEdit.source = this.source
+      blockDom.__tableEdit.onEdit = this.tableEdit.onEdit
+      dom.dataset.tableFrom = String(this.tableEdit.from)
+      dom.dataset.tableTo = String(this.tableEdit.to)
+      dom.dataset.tableSource = this.source
+    }
+    if (this.imageEdit && blockDom.__imageEdit) {
+      blockDom.__imageEdit.from = this.imageEdit.from
+      blockDom.__imageEdit.to = this.imageEdit.to
+      blockDom.__imageEdit.source = this.source
+      blockDom.__imageEdit.onEdit = this.imageEdit.onEdit
+    }
+    return true
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const wrapper = document.createElement('div') as BlockWidgetDom
     wrapper.className = `cm-lp-block cm-lp-block--${this.kind || 'md'}`
     wrapper.dataset.kind = this.kind
+    wrapper.dataset.fingerprint = this.fingerprint
 
     const body = document.createElement('div')
     // 必须同时带 doc-surface：doc.css 的正文排版（表格边框、代码块、引用线）
@@ -130,6 +193,12 @@ class RenderedBlockWidget extends WidgetType {
       wrapper.dataset.tableFrom = String(edit.from)
       wrapper.dataset.tableTo = String(edit.to)
       wrapper.dataset.tableSource = this.source
+      wrapper.__tableEdit = {
+        from: edit.from,
+        to: edit.to,
+        source: this.source,
+        onEdit: edit.onEdit,
+      }
       const button = document.createElement('button')
       button.type = 'button'
       button.className = 'cm-lp-table-edit'
@@ -139,7 +208,10 @@ class RenderedBlockWidget extends WidgetType {
         // 抢在 CM6 之前拦下：否则按下瞬间光标会进入块区间、块装饰被撤掉，按钮当场消失
         event.preventDefault()
         event.stopPropagation()
-        edit.onEdit({ from: edit.from, to: edit.to, source: this.source })
+        const current = wrapper.__tableEdit
+        if (!current) return
+        const range = resolveBlockRange(view, wrapper, current.from, current.to, current.source)
+        current.onEdit({ from: range.from, to: range.to, source: current.source })
       })
       wrapper.appendChild(button)
     }
@@ -153,10 +225,19 @@ class RenderedBlockWidget extends WidgetType {
      */
     if (this.imageEdit) {
       const edit = this.imageEdit
+      wrapper.__imageEdit = {
+        from: edit.from,
+        to: edit.to,
+        source: this.source,
+        onEdit: edit.onEdit,
+      }
       const open = (event: Event): void => {
         event.preventDefault()
         event.stopPropagation()
-        edit.onEdit({ from: edit.from, to: edit.to, source: this.source })
+        const current = wrapper.__imageEdit
+        if (!current) return
+        const range = resolveBlockRange(view, wrapper, current.from, current.to, current.source)
+        current.onEdit({ from: range.from, to: range.to, source: current.source })
       }
       const button = document.createElement('button')
       button.type = 'button'
@@ -178,7 +259,7 @@ class RenderedBlockWidget extends WidgetType {
      * destroy() 拿不到这个闭包变量，挂到元素上让它读取。
      */
     let disposed = false
-    ;(wrapper as HTMLElement & { __cleanup?: () => void }).__cleanup = () => {
+    wrapper.__cleanup = () => {
       disposed = true
     }
 
@@ -192,10 +273,11 @@ class RenderedBlockWidget extends WidgetType {
         })
         body.innerHTML = result.html
         await core.highlightPass(body)
+        if (disposed) return
         await core.mermaidPass(body)
       } catch {
         // 渲染失败保留源码文本，不打断编辑
-        body.textContent = this.source
+        if (!disposed) body.textContent = this.source
       }
     })
 
@@ -203,7 +285,7 @@ class RenderedBlockWidget extends WidgetType {
   }
 
   override destroy(dom: HTMLElement): void {
-    const cleanup = (dom as HTMLElement & { __cleanup?: () => void }).__cleanup
+    const cleanup = (dom as BlockWidgetDom).__cleanup
     cleanup?.()
   }
 
@@ -343,7 +425,7 @@ function listDepth(node: { parent: { name: string; parent: unknown } | null }): 
 /* ---------- frontmatter 解析（编辑态只需折叠它并列出键名） ---------- */
 
 interface FrontmatterInfo {
-  /** 结束位置（含闭合 --- 与其后的换行） */
+  /** 结束位置（停在闭合 `---` 末尾，不含其后的换行符） */
   end: number
   keys: string[]
 }
@@ -357,11 +439,49 @@ interface FrontmatterInfo {
  */
 function parseFrontmatter(text: string): FrontmatterInfo | null {
   const snapshot = readFrontmatter(text)
-  if (snapshot.end === 0 && !snapshot.error) return null
+  // 坏 YAML 与无 frontmatter 时 snapshot.end 均为 0：绝不能返回 0 长度区间，否则会在 offset 0 挂死一块属性卡
+  if (snapshot.end === 0) return null
+  let end = snapshot.end
+  if (end > 0 && text[end - 1] === '\n') end -= 1
+  if (end > 0 && text[end - 1] === '\r') end -= 1
   return {
-    end: snapshot.end,
+    end,
     keys: Object.keys(snapshot.data),
   }
+}
+
+/** 仅按需切出文档头部的 frontmatter 片段，避免大文档编辑时反复 `doc.toString()` */
+function parseFrontmatterDoc(doc: EditorState['doc']): FrontmatterInfo | null {
+  if (doc.length < 7) return null
+  const head = doc.sliceString(0, Math.min(doc.length, 5))
+  if (head !== '---\n' && head !== '---\r\n') return null
+  for (let n = 2; n <= doc.lines; n += 1) {
+    const line = doc.line(n)
+    if (line.text === '---') {
+      return parseFrontmatter(doc.sliceString(0, line.to))
+    }
+  }
+  return null
+}
+
+/**
+ * 判断选区是否进入 frontmatter。
+ *
+ * 唯一豁免：空光标停在 offset 0（刚打开文档时的默认位置），此时保持属性卡折叠；
+ * 只要选区与 frontmatter 相交且不是「offset 0 处的空光标」（例如 Ctrl+A 全选或拖选），
+ * 立即展开原文。
+ */
+function isCursorInsideFrontmatter(state: EditorState, info: FrontmatterInfo | null): boolean {
+  if (info === null) return false
+  return state.selection.ranges.some(
+    range => range.from <= info.end && !(range.empty && range.from === 0),
+  )
+}
+
+function sameLineSet(a: Set<number>, b: Set<number>): boolean {
+  if (a.size !== b.size) return false
+  for (const line of a) if (!b.has(line)) return false
+  return true
 }
 
 /* ---------- 构建装饰 ---------- */
@@ -404,6 +524,9 @@ interface BuildResult {
  */
 interface DecorationValue extends BuildResult {
   frozen: boolean
+  refreshSeq: number
+  activeLines: Set<number>
+  cursorInsideFrontmatter: boolean
 }
 
 /**
@@ -419,8 +542,10 @@ function buildDecorations(
   state: EditorState,
   options: LivePreviewOptions,
   frontmatterInfo: FrontmatterInfo | null,
+  refreshSeq: number,
+  active: Set<number>,
+  cursorInsideFrontmatter: boolean,
 ): BuildResult {
-  const active = activeLines(state)
   const builder: Array<{ from: number; to: number; decoration: Decoration }> = []
   /*
    * 被藏掉的行内标记区间，单独收一份给 `EditorView.atomicRanges`。
@@ -491,14 +616,21 @@ function buildDecorations(
     if (!sticky && rangeHasCursor(from, to)) return
     const startLine = doc.lineAt(from)
     const endLine = doc.lineAt(Math.max(from, to - 1))
-    // 文档主题进指纹：主题切换会让块内配色变，指纹不变的话 CM6 会复用旧 DOM
-    const theme = document.documentElement.dataset.theme ?? 'slate'
+    // 文档主题、明暗外观与显式刷新序号一起进指纹：主题/明暗切换或 editor.refresh() 都会触发块 DOM 更新
+    const rootDataset =
+      typeof document !== 'undefined' ? document.documentElement.dataset : undefined
+    const theme = rootDataset?.theme ?? 'slate'
+    const appearance = rootDataset?.appearance ?? ''
     const decoration = Decoration.replace({
       block: true,
       widget: new RenderedBlockWidget(
         source,
         kind,
-        fingerprint(kind, source, `${extra ?? ''}\u0001${theme}`),
+        fingerprint(
+          kind,
+          source,
+          `${extra ?? ''}\u0001${theme}\u0001${appearance}\u0001${refreshSeq}`,
+        ),
         // 表格块的「编辑表格」按钮要能定位原文区间，位置在建立装饰时才知道
         kind === 'table' && options.onEditTable
           ? { from: startLine.from, to: endLine.to, onEdit: options.onEditTable }
@@ -561,14 +693,8 @@ function buildDecorations(
 
   /*
    * frontmatter 折叠：光标在属性区内部才展开，否则折叠成属性卡。
-   *
-   * 「光标恰好在文档开头（offset 0）」不算进入 frontmatter——进入编辑模式时
-   * 选区默认落在 0，若按普通行判定，所有带 frontmatter 的文档一进编辑态
-   * 就顶着三行属性原文，属性卡等于永远不出现。
+   * 判定逻辑见 `isCursorInsideFrontmatter`。
    */
-  const cursorInsideFrontmatter =
-    frontmatterInfo !== null &&
-    state.selection.ranges.some(range => range.from > 0 && range.from < (frontmatterInfo?.end ?? 0))
   if (frontmatterInfo && !cursorInsideFrontmatter) {
     builder.push({
       from: 0,
@@ -593,9 +719,10 @@ function buildDecorations(
    * 只有这类静默缺失。删除。
    */
   tree.iterate({
-    from: frontmatterInfo?.end ?? 0,
+    from: frontmatterInfo ? Math.min(doc.length, frontmatterInfo.end + 1) : 0,
     to: doc.length,
     enter: ref => {
+      if (frontmatterInfo && ref.to <= frontmatterInfo.end) return false
       const node = ref.node
       const name = node.name
 
@@ -603,8 +730,8 @@ function buildDecorations(
 
       if (name === 'FencedCode') {
         const raw = text.slice(ref.from, ref.to)
-        const info = /^```+\s*([\w+-]*)/.exec(raw)?.[1] ?? ''
-        block(ref.from, ref.to, info, raw)
+        const info = /^(?:`{3,}|~{3,})\s*([\w+-]*)/.exec(raw)?.[1] ?? ''
+        block(ref.from, ref.to, info.toLowerCase(), raw)
         return false
       }
 
@@ -703,13 +830,16 @@ function buildDecorations(
       if (name === 'ListMark') {
         /*
          * 有序列表的数字保持原样：`1.` 本身就是读者要看的形态，换成符号反而丢信息。
-         * 其余标记（`-` / `*` / `+`）无条件替换成圆点——光标行也一样，否则
-         * 刚敲下 `- ` 时项目符号与缩进都要等光标移开才出现。
+         * 直接读 ListMark 自身切片与同级 Task 节点，而不是对整行做行首正则——
+         * 否则引用块里的 `> 1. 项`、`> - [ ] 任务` 会因行首是 `>` 而误判。
          */
-        const line = doc.lineAt(ref.from)
-        if (/^\s*\d+[.)]/.test(line.text)) return
+        const mark = text.slice(ref.from, ref.to)
+        if (/^\d+[.)]$/.test(mark)) return
         // 任务列表项由 TaskMarker 画勾选框，圆点会让一行出现两个符号
-        if (/^\s*[-*+]\s+\[[ xX]\]/.test(line.text)) {
+        if (
+          node.nextSibling?.name === 'Task' ||
+          Boolean(node.parent?.getChild('Task')?.getChild('TaskMarker'))
+        ) {
           hide(ref.from, ref.to)
           return
         }
@@ -746,8 +876,8 @@ function buildDecorations(
       }
 
       if (name === 'URL') {
-        // 裸 URL（autolink）保留原样；图片与链接里的 URL 由上面的 Link 分支处理
-        if (node.parent?.name === 'Image' || node.parent?.name === 'Link') hide(ref.from, ref.to)
+        // 裸 URL（autolink）与行内图片（Image 走保留源码策略）都保留原样；仅隐藏 Link 里的 URL
+        if (node.parent?.name === 'Link') hide(ref.from, ref.to)
         return
       }
 
@@ -832,10 +962,21 @@ function innerRange(node: {
  */
 function frontmatterField(): StateField<FrontmatterInfo | null> {
   return StateField.define<FrontmatterInfo | null>({
-    create: state => parseFrontmatter(state.doc.toString()),
+    create: state => parseFrontmatterDoc(state.doc),
     update(value, tr) {
       if (!tr.docChanged) return value
-      return parseFrontmatter(tr.state.doc.toString())
+      const guardEnd = value ? value.end + 1 : 4
+      let touchesHead = false
+      tr.changes.iterChangedRanges(fromA => {
+        if (fromA <= guardEnd) touchesHead = true
+      })
+      if (!touchesHead) {
+        if (value !== null) return value
+        // 若文档以 `---` 开头但此前未闭合/坏 YAML，下游改动可能闭合或修复它
+        const head = tr.state.doc.sliceString(0, Math.min(tr.state.doc.length, 5))
+        if (head !== '---\n' && head !== '---\r\n') return null
+      }
+      return parseFrontmatterDoc(tr.state.doc)
     },
   })
 }
@@ -880,7 +1021,15 @@ function decorationField(
     create(state) {
       // 初始没有 viewport 信息：先按全文构建（文档第一次挂载时视口覆盖全文）
       const info = state.field(frontmatter, false) ?? null
-      return { ...buildDecorations(state, options, info), frozen: false }
+      const active = activeLines(state)
+      const inFm = isCursorInsideFrontmatter(state, info)
+      return {
+        ...buildDecorations(state, options, info, 0, active, inFm),
+        frozen: false,
+        refreshSeq: 0,
+        activeLines: active,
+        cursorInsideFrontmatter: inFm,
+      }
     },
     update(value, tr) {
       const freezeSignal = tr.effects.find(effect => effect.is(freezeEffect))?.value
@@ -897,6 +1046,7 @@ function decorationField(
        */
       if (freezeSignal === true) {
         return {
+          ...value,
           decorations: value.decorations.map(tr.changes),
           atoms: value.atoms.map(tr.changes),
           frozen: true,
@@ -904,6 +1054,7 @@ function decorationField(
       }
       if (value.frozen && freezeSignal !== false) {
         return {
+          ...value,
           decorations: value.decorations.map(tr.changes),
           atoms: value.atoms.map(tr.changes),
           frozen: true,
@@ -916,6 +1067,20 @@ function decorationField(
       // 文档/选区变了就重建；否则只有显式刷新（主题切换、解冻）时才重建
       if (!tr.docChanged && !tr.selection && !refreshed && freezeSignal !== false) return value
 
+      const active = activeLines(tr.state)
+      const inFm = isCursorInsideFrontmatter(tr.state, info)
+      // 仅选区变化且活跃行集合与 frontmatter 展开态均未改变（例如同行内左右移动光标）：跳过整篇重建
+      if (
+        !tr.docChanged &&
+        !refreshed &&
+        freezeSignal !== false &&
+        inFm === value.cursorInsideFrontmatter &&
+        sameLineSet(active, value.activeLines)
+      ) {
+        return value
+      }
+
+      const refreshSeq = refreshed ? value.refreshSeq + 1 : value.refreshSeq
       /*
        * **永远按全文构建，不做视口窗口化。**
        *
@@ -929,7 +1094,13 @@ function decorationField(
        * 重建，滚动并不重建。省下的只有「滚动到未构建区域」这一种情况，代价却是
        * 一类很难复现的渲染缺失。删除。
        */
-      return { ...buildDecorations(tr.state, options, info), frozen: false }
+      return {
+        ...buildDecorations(tr.state, options, info, refreshSeq, active, inFm),
+        frozen: false,
+        refreshSeq,
+        activeLines: active,
+        cursorInsideFrontmatter: inFm,
+      }
     },
     provide: field => [
       EditorView.decorations.from(field, value => value.decorations),
@@ -944,37 +1115,20 @@ function decorationField(
 }
 
 /**
- * IME 冻结：组合输入期间清空装饰回到纯源码，组合结束恢复。
- *
- * 为什么是「清空」而不是「冻结不动」：组合期间文档会被输入法临时改写，
- * 任何基于旧文本的块装饰都会让候选框跳到别处。清空是唯一稳定的做法。
+ * IME 冻结：直接在 compositionstart / compositionend 事件里同步派发 freezeEffect，
+ * 消除旧 ViewPlugin + requestAnimationFrame 方案导致的 1 帧滞后（首帧组合输入仍会触发装饰重建）。
  */
 function compositionGuard(): Extension {
-  return ViewPlugin.fromClass(
-    class {
-      private frozen = false
-      readonly view: EditorView
-
-      constructor(view: EditorView) {
-        this.view = view
-      }
-
-      update(update: ViewUpdate): void {
-        const composing = update.view.composing
-        if (composing === this.frozen) return
-        this.frozen = composing
-        // ⚠️ 不能在 update 回调里直接 dispatch：CM6 正在处理事务，期间再派发会抛
-        // "Calls to EditorView.update are not allowed while an update is in progress"。
-        // 推到下一帧执行——组合期间本来就不该有同步重排，晚一帧正好。
-        const view = update.view
-        requestAnimationFrame(() => {
-          // 视图可能在这一帧内被销毁（切换模式/换文档）：用 parentNode 判断存活，
-          // `destroyed` 是私有字段，外部读不到
-          if (view.dom.parentNode) view.dispatch({ effects: freezeEffect.of(composing) })
-        })
-      }
+  return EditorView.domEventHandlers({
+    compositionstart(_event, view) {
+      view.dispatch({ effects: freezeEffect.of(true) })
+      return false
     },
-  )
+    compositionend(_event, view) {
+      view.dispatch({ effects: freezeEffect.of(false) })
+      return false
+    },
+  })
 }
 
 /**
@@ -1022,14 +1176,16 @@ function fenceBlockClickHandler(options: LivePreviewOptions): Extension {
       if (pos < 0) return false
       const first = view.state.doc.lineAt(pos)
       /*
-       * 从块起始行往下扫到配对的收尾围栏：围栏块一定以 ``` 开头、以 ``` 结束。
-       * 用「行文本以 ``` 开头」而不是「找下一个 nodeRange」，是因为 nodeRange
-       * 在这里拿到的可能是内层的代码文本节点，区间会短一截（少掉收尾围栏）。
+       * 从块起始行往下扫到配对的收尾围栏：支持反引号与波浪线围栏（``` / ~~~）及更长围栏。
        */
+      const openFence = /^\s*(`{3,}|~{3,})/.exec(first.text)?.[1]
+      const fenceChar = openFence?.[0] ?? '`'
+      const fenceLen = openFence?.length ?? 3
+      const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`)
       let last = first.number
       for (let n = first.number + 1; n <= view.state.doc.lines; n += 1) {
         const text = view.state.doc.line(n).text
-        if (/^\s*```/.test(text)) {
+        if (closeRe.test(text)) {
           last = n
           break
         }
@@ -1038,7 +1194,7 @@ function fenceBlockClickHandler(options: LivePreviewOptions): Extension {
       const from = first.from
       const to = view.state.doc.line(last).to
       const source = view.state.doc.sliceString(from, to)
-      if (!source.includes('mermaid')) return false
+      if (!source.toLowerCase().includes('mermaid')) return false
       event.preventDefault()
       onEdit({ from, to, source })
       return true
@@ -1066,7 +1222,7 @@ function fenceBlockClickHandler(options: LivePreviewOptions): Extension {
  */
 function tableBlockClickHandler(options: LivePreviewOptions): Extension {
   return EditorView.domEventHandlers({
-    mousedown(event) {
+    mousedown(event, view) {
       const onEdit = options.onEditTable
       if (!onEdit) return false
       const target = event.target as HTMLElement | null
@@ -1075,11 +1231,12 @@ function tableBlockClickHandler(options: LivePreviewOptions): Extension {
       // 必须是表格本体（table 之内）：块外框的留白要留给「插入正文」
       if (!target?.closest('.cm-lp-block--table table')) return false
       const wrapper = target.closest<HTMLElement>('.cm-lp-block--table')
-      const from = Number(wrapper?.dataset.tableFrom)
-      const to = Number(wrapper?.dataset.tableTo)
-      if (!wrapper || !Number.isFinite(from) || !Number.isFinite(to)) return false
+      const savedFrom = Number(wrapper?.dataset.tableFrom)
+      const savedTo = Number(wrapper?.dataset.tableTo)
+      if (!wrapper || !Number.isFinite(savedFrom) || !Number.isFinite(savedTo)) return false
       event.preventDefault()
       const source = wrapper.dataset.tableSource ?? ''
+      const { from, to } = resolveBlockRange(view, wrapper, savedFrom, savedTo, source)
       onEdit({ from, to, source })
       return true
     },
@@ -1106,13 +1263,31 @@ function taskBoxClickHandler(): Extension {
       const coords = view.posAtCoords({ x: event.clientX, y: event.clientY })
       if (coords === null) return true
       const line = view.state.doc.lineAt(coords)
-      // TaskMarker 只在行首的 `- [ ]` 位置；整行扫一遍比依赖 widget 的坐标更稳
-      const match = /\[\s*([ xX]?)\s*\]/.exec(line.text)
-      if (!match || match.index === undefined) return true
-      const checked = /[xX]/.test(match[1] ?? '')
-      const from = line.from + match.index
+      // 优先取语法树里的 TaskMarker 节点，其次按行首列表前缀（含引用 `>` 嵌套）锚定，
+      // 避免误匹配正文里出现的 `[ ]` 字面量
+      let marker: { from: number; to: number } | null = null
+      syntaxTree(view.state).iterate({
+        from: line.from,
+        to: line.to,
+        enter: ref => {
+          if (ref.name === 'TaskMarker') {
+            marker = { from: ref.from, to: ref.to }
+            return false
+          }
+          return
+        },
+      })
+      if (!marker) {
+        const match = /^((?:[ \t]*>[ \t]*)*[ \t]*(?:[-*+]|\d+[.)])[ \t]+)(\[[ xX]\])/.exec(
+          line.text,
+        )
+        if (!match?.[2]) return true
+        const from = line.from + (match[1]?.length ?? 0)
+        marker = { from, to: from + match[2].length }
+      }
+      const checked = /\[[xX]\]/.test(view.state.doc.sliceString(marker.from, marker.to))
       view.dispatch({
-        changes: { from, to: from + match[0].length, insert: checked ? '[ ]' : '[x]' },
+        changes: { from: marker.from, to: marker.to, insert: checked ? '[ ]' : '[x]' },
       })
       return true
     },
@@ -1132,7 +1307,7 @@ function frontmatterClickHandler(): Extension {
     mousedown(event, view) {
       const target = event.target as HTMLElement | null
       if (!target?.closest('.cm-lp-frontmatter')) return false
-      const info = parseFrontmatter(view.state.doc.toString())
+      const info = parseFrontmatterDoc(view.state.doc)
       if (!info) return false
       event.preventDefault()
       // 落在开头 `---` 之后：既在属性区内（会展开），又不至于挤在分隔符上

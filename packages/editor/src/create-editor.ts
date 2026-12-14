@@ -362,15 +362,20 @@ function toggleLinePrefix(view: EditorView, kind: LinePrefixKind): void {
     // 先把三种行前缀都剥掉（保留缩进），再按需套上目标前缀
     let body = line.text
     let indent = ''
+    let matched = false
     for (const pattern of Object.values(PREFIX_PATTERNS)) {
       const match = pattern.exec(body)
       if (match) {
         indent = match[1] ?? ''
         body = body.slice(match[0].length)
+        matched = true
         break
       }
     }
-    if (!indent) indent = /^(\s*)/.exec(line.text)?.[1] ?? ''
+    if (!matched) {
+      indent = /^(\s*)/.exec(line.text)?.[1] ?? ''
+      body = line.text.slice(indent.length)
+    }
 
     let next = `${indent}${body}`
     if (!allHave) {
@@ -408,6 +413,9 @@ function toggleWrap(view: EditorView, marker: string): boolean {
 export function createEditor(options: CreateEditorOptions): EditorHandle {
   const { parent, doc, mode } = options
   let currentMode = mode
+  let sourceWrap = options.wrap !== false
+  const wrapExtension = (): Extension =>
+    currentMode === 'live' || sourceWrap ? EditorView.lineWrapping : []
 
   // 两个模式的装饰层都提前构造：切换时只替换隔间内容，不重建文档
   const liveExtension: Extension = [
@@ -438,7 +446,7 @@ export function createEditor(options: CreateEditorOptions): EditorHandle {
     highlightSelectionMatches(),
     // 行号只在源码模式出现：文档编辑不是写代码，常驻行号是代码编辑器的视觉包袱
     gutterCompartment.of(currentMode === 'source' ? [lineNumbers(), leadingWhitespace()] : []),
-    wrapCompartment.of(options.wrap === false ? [] : EditorView.lineWrapping),
+    wrapCompartment.of(wrapExtension()),
     // base 必须是 markdownLanguage（含 GFM）——默认的 commonmark 解析不出表格节点
     markdown({ base: markdownLanguage }),
     syntaxHighlighting(markdownHighlight),
@@ -579,6 +587,7 @@ export function createEditor(options: CreateEditorOptions): EditorHandle {
           gutterCompartment.reconfigure(
             next === 'source' ? [lineNumbers(), leadingWhitespace()] : [],
           ),
+          wrapCompartment.reconfigure(wrapExtension()),
         ],
       })
     },
@@ -678,11 +687,12 @@ export function createEditor(options: CreateEditorOptions): EditorHandle {
     },
     gotoPos(pos) {
       const clamped = Math.max(0, Math.min(pos, view.state.doc.length))
-      view.dispatch({ selection: { anchor: clamped } })
+      view.dispatch({ selection: { anchor: clamped }, scrollIntoView: true })
       view.focus()
     },
     setWrap(wrap) {
-      view.dispatch({ effects: wrapCompartment.reconfigure(wrap ? EditorView.lineWrapping : []) })
+      sourceWrap = wrap
+      view.dispatch({ effects: wrapCompartment.reconfigure(wrapExtension()) })
     },
   }
 }
