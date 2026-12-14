@@ -12,7 +12,8 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 
 const { createLocalAssetRegistry } = await import('../apps/desktop/src/main/local-assets.ts')
-const { pinSize } = await import('../apps/desktop/src/renderer/src/components/viewer/svg-size.ts')
+const { computeFitTransform, computeResetTransform, pinSize } =
+  await import('../apps/desktop/src/renderer/src/components/viewer/svg-size.ts')
 
 /*
  * 路径一律用宿主原生写法拼出来，不能写死 `C:\docs\note.md`。
@@ -103,4 +104,71 @@ test('尺寸钉定：百分比宽度一律换成 viewBox 的实际尺寸', () =>
   assert.equal(pinSize('100%', null), null)
   // viewBox 畸形（0 宽高）同样视为不可用
   assert.equal(pinSize('100%', '0 0 0 0'), null)
+})
+
+test('大图适应：超宽/超高图表按视口完整缩放并双向居中，不再固定 100% 卡在左上角', () => {
+  // 宽流程图（2400×1200）放进 1400×800 视口，留白 24px → 可用区 1352×752
+  const wide = computeFitTransform({
+    contentW: 2400,
+    contentH: 1200,
+    viewportW: 1400,
+    viewportH: 800,
+  })
+  assert.ok(wide)
+  assert.ok(wide.scale < 1, `超宽图必须缩小装下，实际 scale=${wide.scale}`)
+  const wideW = 2400 * wide.scale
+  const wideH = 1200 * wide.scale
+  assert.ok(wideW <= 1400 - 48 + 0.5 && wideH <= 800 - 48 + 0.5, '缩放后整图必须完全落在视口留白内')
+  assert.ok(Math.abs(wide.tx - (1400 - wideW) / 2) < 0.5, '水平方向必须居中')
+  assert.ok(Math.abs(wide.ty - (800 - wideH) / 2) < 0.5, '垂直方向必须居中')
+
+  // 高流程图（800×1600）放进 1400×800 视口
+  const tall = computeFitTransform({
+    contentW: 800,
+    contentH: 1600,
+    viewportW: 1400,
+    viewportH: 800,
+  })
+  assert.ok(tall)
+  assert.ok(Math.abs(tall.scale - (800 - 48) / 1600) < 1e-6)
+  assert.ok(Math.abs(tall.tx - (1400 - 800 * tall.scale) / 2) < 0.5, '高图水平必须居中')
+  assert.ok(Math.abs(tall.ty - 24) < 0.5, '高图垂直顶底留白对称')
+
+  // 小图（400×240）：不放大超过 100%，严格居中
+  const small = computeFitTransform({
+    contentW: 400,
+    contentH: 240,
+    viewportW: 1400,
+    viewportH: 800,
+  })
+  assert.deepEqual(small, { scale: 1, tx: 500, ty: 280 })
+
+  // 极宽超大图（18000×800）：默认下限 0.05 能装下并居中
+  const huge = computeFitTransform({
+    contentW: 18000,
+    contentH: 800,
+    viewportW: 1400,
+    viewportH: 800,
+  })
+  assert.ok(huge)
+  assert.ok(18000 * huge.scale <= 1400 - 48 + 0.5)
+  assert.ok(Math.abs(huge.tx - 24) < 0.5)
+  assert.ok(Math.abs(huge.ty - (800 - 800 * huge.scale) / 2) < 0.5)
+
+  // 未就绪视口返回 null
+  assert.equal(
+    computeFitTransform({ contentW: 800, contentH: 600, viewportW: 0, viewportH: 0 }),
+    null,
+  )
+})
+
+test('100% 原始尺寸复位：水平始终居中（宽图不贴空左上角），垂直装不下时从顶部留白开始', () => {
+  assert.deepEqual(
+    computeResetTransform({ contentW: 600, contentH: 400, viewportW: 1400, viewportH: 800 }),
+    { scale: 1, tx: 400, ty: 200 },
+  )
+  assert.deepEqual(
+    computeResetTransform({ contentW: 2000, contentH: 1200, viewportW: 1400, viewportH: 800 }),
+    { scale: 1, tx: -300, ty: 24 },
+  )
 })

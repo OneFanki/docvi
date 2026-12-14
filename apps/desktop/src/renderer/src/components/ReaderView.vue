@@ -121,13 +121,22 @@ const emit = defineEmits<{
    * 切视图时才保存的话，用户滚完到下次动作之间的位置从未落盘——任何一次
    * 重新应用位置（切标签回来、重渲染）拿到的都是陈旧值。
    */
-  scrolled: [payload: { topLine: number; scrollY: number }]
+  scrolled: [payload: { path: string; topLine: number; scrollY: number }]
 }>()
 
 const scroller = ref<HTMLElement | null>(null)
 const host = ref<HTMLElement | null>(null)
 const rendered = ref<RenderResult | null>(null)
 const copiedLang = ref<string | null>(null)
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearCopiedLang(): void {
+  if (copiedTimer !== null) {
+    clearTimeout(copiedTimer)
+    copiedTimer = null
+  }
+  copiedLang.value = null
+}
 
 /** 导出下拉：三种格式各有各的用途，单图标表达不了选择，所以做成菜单 */
 const exportOpen = ref(false)
@@ -276,6 +285,14 @@ const findQuery = ref('')
 const findRanges = ref<Range[]>([])
 const findIndex = ref(0)
 const findInput = ref<HTMLInputElement | null>(null)
+let findTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelFindTimer(): void {
+  if (findTimer !== null) {
+    clearTimeout(findTimer)
+    findTimer = null
+  }
+}
 
 const findCount = computed(() => findRanges.value.length)
 
@@ -308,6 +325,7 @@ function step(delta: number): void {
 }
 
 function closeFind(): void {
+  cancelFindTimer()
   findOpen.value = false
   findQuery.value = ''
   findRanges.value = []
@@ -324,7 +342,17 @@ function openFind(): void {
   })
 }
 
-watch(findQuery, () => runFind())
+watch(findQuery, value => {
+  cancelFindTimer()
+  if (!value.trim()) {
+    runFind()
+    return
+  }
+  findTimer = setTimeout(() => {
+    findTimer = null
+    runFind()
+  }, 100)
+})
 
 /* ---------- 大图查看（图片 / mermaid） ---------- */
 
@@ -393,7 +421,6 @@ watch(
   () => props.docTheme,
   () => {
     themeTick.value += 1
-    if (findQuery.value) void nextTick(() => runFind())
   },
 )
 
@@ -418,8 +445,45 @@ let skeletonTimer: ReturnType<typeof setTimeout> | null = null
  * 「换库打开同名文档」误判成同文档重渲染，那种情况正需要门控。
  */
 let lastRenderedPath: string | null = null
+/** 当前 DOM（.at-doc）实际已挂载并渲染出来的文档绝对路径（换文档期间为 null） */
+let mountedDocPath: string | null = null
 /** 骨架淡出时长，与 CSS 里的 transition 保持一致 */
 const SKELETON_FADE_MS = 120
+
+/*
+ * 滚动位置上报与恢复守卫声明在渲染 watch（immediate: true）之前，
+ * 避免首帧同步回调里触发 TDZ（Cannot access before initialization）。
+ */
+let scrollReportTimer: ReturnType<typeof setTimeout> | null = null
+let pendingScroll: { path: string; topLine: number; scrollY: number } | null = null
+/**
+ * 正在按记录恢复位置。
+ *
+ * 恢复本身会触发 scroll 事件：把 scrollTop 设成 1733 后，浏览器还会因布局
+ * 重排、图片解码再发出几次 scroll。若这些也上报，最后一条会把刚才恢复的
+ * 正确值覆盖成中间态（实测 1733 → 95），于是「恢复成功但界面仍然回顶」。
+ *
+ * 抑制窗口取 300ms：大于 200ms 的节流间隔，覆盖完整一次恢复。
+ */
+let restoring = false
+let restoringTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearPendingScroll(): void {
+  if (scrollReportTimer) {
+    clearTimeout(scrollReportTimer)
+    scrollReportTimer = null
+  }
+  pendingScroll = null
+}
+
+function beginRestore(): void {
+  restoring = true
+  if (restoringTimer) clearTimeout(restoringTimer)
+  restoringTimer = setTimeout(() => {
+    restoring = false
+    restoringTimer = null
+  }, 300)
+}
 
 function beginDocSwitch(): void {
   if (skeletonTimer !== null) {
@@ -449,6 +513,10 @@ watch(
 
     if (!doc) {
       rendered.value = null
+      mountedDocPath = null
+      lastRenderedPath = null
+      clearCopiedLang()
+      clearPendingScroll()
       showSkeleton.value = false
       emit('outline', [])
       return
@@ -456,16 +524,29 @@ watch(
 
     const pathChanged = doc.absolutePath !== lastRenderedPath
     lastRenderedPath = doc.absolutePath
-    if (pathChanged) beginDocSwitch()
+    if (pathChanged) {
+      /*
+       * 换文档时立刻清空旧文档尚未上报的滚动计时器，并把当前 DOM 标记为未就绪：
+       *  - 避免旧文档的 200ms 节流回调落到新激活的标签上；
+       *  - 避免宿主在切换瞬间把旧 DOM 的 getTopLine() 当成新文档的锚点。
+       */
+      mountedDocPath = null
+      clearCopiedLang()
+      clearPendingScroll()
+      beginDocSwitch()
+    }
 
     /*
      * 换文档（含切标签复用本实例）时先把滚动归零。
      *
      * 不归零的话，新正文会先按旧文档的 scrollTop 渲染出来——短文档会卡在
      * 一个错误的中途位置，长文档则会短暂显示「另一篇文档的同一高度」。
-     * 归零本身不进滚动上报（`restoring` 守卫会挡掉），所以不会污染记录。
+     * 必须先开启 restoring 守卫再归零，否则浏览器派发的 scroll 事件会落进上报链路。
      */
-    if (scroller.value) scroller.value.scrollTop = 0
+    if (scroller.value) {
+      beginRestore()
+      scroller.value.scrollTop = 0
+    }
 
     const current = ++generation
     /*
@@ -496,6 +577,7 @@ watch(
 
     await nextTick()
     if (current !== generation) return
+    mountedDocPath = doc.absolutePath
 
     try {
       const surface = host.value?.querySelector<HTMLElement>('.at-doc')
@@ -544,10 +626,16 @@ watch(
 
 onBeforeUnmount(() => {
   generation += 1
+  cancelFindTimer()
+  clearCopiedLang()
   /* 骨架淡出的定时器必须清掉：卸载后再触发会写已销毁的 ref */
   if (skeletonTimer !== null) {
     clearTimeout(skeletonTimer)
     skeletonTimer = null
+  }
+  if (restoringTimer !== null) {
+    clearTimeout(restoringTimer)
+    restoringTimer = null
   }
   clearMatches()
   /* 卸载前把最后一段未上报的滚动位置发出去，否则关闭/切换会丢最后几十像素 */
@@ -637,6 +725,11 @@ async function onContentClick(event: MouseEvent): Promise<void> {
     await navigator.clipboard.writeText(code)
     button.dataset.copied = '1'
     copiedLang.value = wrapper?.className.match(/language-([\w-]+)/)?.[1] ?? null
+    if (copiedTimer !== null) clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
+      copiedLang.value = null
+      copiedTimer = null
+    }, 1400)
     window.setTimeout(() => delete button.dataset.copied, 1400)
   } catch {
     emit('error', '复制失败：剪贴板不可用')
@@ -654,40 +747,18 @@ async function onContentClick(event: MouseEvent): Promise<void> {
  * 防抖永远不触发（每次都被重置），反而永远写不进去。200ms 既保证「几乎实时」，
  * 又让防抖有机会落盘。
  */
-let scrollReportTimer: ReturnType<typeof setTimeout> | null = null
-let pendingScroll: { topLine: number; scrollY: number } | null = null
-/**
- * 正在按记录恢复位置。
- *
- * 恢复本身会触发 scroll 事件：把 scrollTop 设成 1733 后，浏览器还会因布局
- * 重排、图片解码再发出几次 scroll。若这些也上报，最后一条会把刚才恢复的
- * 正确值覆盖成中间态（实测 1733 → 95），于是「恢复成功但界面仍然回顶」。
- *
- * 抑制窗口取 300ms：大于 200ms 的节流间隔，覆盖完整一次恢复。
- */
-let restoring = false
-let restoringTimer: ReturnType<typeof setTimeout> | null = null
-
-function beginRestore(): void {
-  restoring = true
-  if (restoringTimer) clearTimeout(restoringTimer)
-  restoringTimer = setTimeout(() => {
-    restoring = false
-    restoringTimer = null
-  }, 300)
-}
-
 function reportScroll(): void {
-  /* 恢复过程引发的 scroll 是副作用，不是用户操作，不能写回存储 */
-  if (restoring) return
+  /* 恢复过程或换文档渲染间隙引发的 scroll 不是用户操作，不能写回存储 */
+  if (restoring || !mountedDocPath) return
   const el = scroller.value
   if (!el) return
   const surface = host.value?.querySelector<HTMLElement>('.at-doc')
   if (!surface) return
+  const blocks = surface.querySelectorAll<HTMLElement>('[data-source-line]')
   const viewportTop = el.getBoundingClientRect().top
   let line = 0
   let found = false
-  for (const block of surface.querySelectorAll<HTMLElement>('[data-source-line]')) {
+  for (const block of blocks) {
     const value = Number(block.dataset.sourceLine)
     if (!Number.isFinite(value)) continue
     if (block.getBoundingClientRect().bottom <= viewportTop + 1) {
@@ -695,11 +766,19 @@ function reportScroll(): void {
       found = true
     } else break
   }
-  pendingScroll = { topLine: found ? line : -1, scrollY: Math.round(el.scrollTop) }
+  const firstLine = Number(blocks[0]?.dataset.sourceLine)
+  const topLine = found ? line : Number.isFinite(firstLine) ? 0 : -1
+  pendingScroll = {
+    path: mountedDocPath,
+    topLine,
+    scrollY: Math.round(el.scrollTop),
+  }
   if (scrollReportTimer) return
   scrollReportTimer = setTimeout(() => {
     scrollReportTimer = null
-    if (pendingScroll) emit('scrolled', pendingScroll)
+    const payload = pendingScroll
+    pendingScroll = null
+    if (payload) emit('scrolled', payload)
   }, 200)
 }
 
@@ -710,8 +789,9 @@ function flushScroll(): void {
     scrollReportTimer = null
   }
   if (pendingScroll) {
-    emit('scrolled', pendingScroll)
+    const payload = pendingScroll
     pendingScroll = null
+    emit('scrolled', payload)
   }
 }
 
@@ -722,6 +802,8 @@ watch(scroller, el => {
 /* 供父组件控制（标签切换保位 / 大纲跳转 / 全局快捷键） */
 defineExpose({
   host,
+  /** 当前 DOM 实际挂载的文档绝对路径（换文档渲染前为 null，防止跨文档误读滚动锚点） */
+  getRenderedPath: () => mountedDocPath,
   /** 把待上报的滚动位置立刻发出去（父组件在切走前调，避免丢最后一段） */
   flushScroll,
   openFind,

@@ -14,6 +14,89 @@ export interface PinnedSize {
   height: number
 }
 
+export interface FitTransformInput {
+  contentW: number
+  contentH: number
+  viewportW: number
+  viewportH: number
+  padding?: number
+  min?: number
+  max?: number
+  /** 适应视口时的缩放下限（默认 0 = 不设限，优先完整展示全图） */
+  fitFloor?: number
+}
+
+export interface TransformState {
+  scale: number
+  tx: number
+  ty: number
+}
+
+/**
+ * 计算「适应视口并居中」的缩放与平移（纯函数，可单测）。
+ *
+ * 规则：
+ *  - 内容超出视口时缩小到刚好装下（受 `min` / `fitFloor` 约束），不放大超过 100%；
+ *  - 装得下的轴严格居中，装不下的轴贴齐留白起点（允许 0.5px 浮点误差，防止临界抖动）。
+ */
+export function computeFitTransform(input: FitTransformInput): TransformState | null {
+  const { contentW, contentH, viewportW, viewportH } = input
+  const padding = input.padding ?? 24
+  const min = input.min ?? 0.05
+  const max = input.max ?? 8
+  const fitFloor = input.fitFloor ?? 0
+
+  if (
+    !Number.isFinite(contentW) ||
+    !Number.isFinite(contentH) ||
+    !Number.isFinite(viewportW) ||
+    !Number.isFinite(viewportH) ||
+    contentW < 1 ||
+    contentH < 1 ||
+    viewportW < 80 ||
+    viewportH < 80
+  ) {
+    return null
+  }
+
+  const vw = Math.max(1, viewportW - padding * 2)
+  const vh = Math.max(1, viewportH - padding * 2)
+  const raw = Math.min(vw / contentW, vh / contentH)
+  const clamped = Math.min(max, Math.max(min, raw))
+  const computed = Math.min(1, clamped)
+  const scale = fitFloor > 0 ? Math.max(computed, Math.min(1, fitFloor)) : computed
+  const scaledW = contentW * scale
+  const scaledH = contentH * scale
+
+  return {
+    scale,
+    tx: scaledW <= vw + 0.5 ? (viewportW - scaledW) / 2 : padding,
+    ty: scaledH <= vh + 0.5 ? (viewportH - scaledH) / 2 : padding,
+  }
+}
+
+/**
+ * 计算「100% 原始尺寸」时的对齐平移（纯函数，可单测）。
+ *
+ * 水平方向始终居中（宽流程图/树图根节点通常在中轴，顶在左上角会看到大片空白）；
+ * 垂直方向装得下就居中，装不下从顶部留白开始。
+ */
+export function computeResetTransform(input: {
+  contentW: number
+  contentH: number
+  viewportW: number
+  viewportH: number
+  padding?: number
+}): TransformState {
+  const padding = input.padding ?? 24
+  const { contentW, contentH, viewportW, viewportH } = input
+  return {
+    scale: 1,
+    tx: (viewportW - contentW) / 2,
+    ty: contentH <= viewportH ? (viewportH - contentH) / 2 : padding,
+  }
+}
+
 /**
  * 按 viewBox 算出应当钉死的像素尺寸。
  *

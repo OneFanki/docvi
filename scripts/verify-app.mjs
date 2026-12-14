@@ -53,13 +53,22 @@ for (const [dir, name, extra] of [
   writeFileSync(
     join(dir, 'docs.config.yaml'),
     `title: 工作区${name}\nsidebar:\n  - text: 首页\n    path: index.md\n${
-      extra ? '  - text: 第二篇\n    path: second.md\n  - text: 第三篇\n    path: third.md\n' : ''
+      extra
+        ? '  - text: 第二篇\n    path: second.md\n  - text: 第三篇\n    path: third.md\n  - text: 第四篇\n    path: fourth.md\n'
+        : ''
     }`,
   )
 }
 writeFileSync(join(wsA, 'index.md'), '# A 首页\n\n' + 'A 段落\n\n'.repeat(120))
 writeFileSync(join(wsA, 'second.md'), '# A 第二篇\n\n第二篇正文\n')
 writeFileSync(join(wsA, 'third.md'), '# A 第三篇\n\n第三篇正文\n')
+writeFileSync(
+  join(wsA, 'fourth.md'),
+  '# A 第四篇\n\n```mermaid\nflowchart LR\n' +
+    '  N1[节点一宽标题内容] --> N2[节点二宽标题内容] --> N3[节点三宽标题内容] --> N4[节点四宽标题内容] --> N5[节点五宽标题内容] --> N6[节点六宽标题内容] --> N7[节点七宽标题内容] --> N8[节点八宽标题内容]\n' +
+    '```\n\n' +
+    '第四篇段落\n\n'.repeat(120),
+)
 writeFileSync(join(wsB, 'index.md'), '# B 首页\n\nB 内容\n')
 
 const dataDir = mkdtempSync(join(tmpdir(), 'docvi-e2e-data-'))
@@ -394,6 +403,47 @@ try {
     }
     const recordedBefore = activeRefNow()
 
+    // 单击一篇此前从未打开过标签的长文档：绝不能继承上一篇（首页）的滚动位置
+    const freshLong = byText('第四篇')
+    if (!freshLong) return { error: '找不到第四篇', before }
+    freshLong.click()
+    await new Promise(r => setTimeout(r, 1500))
+    const scFresh = document.querySelector('.reader')
+    const freshScrollTop = scFresh ? Math.round(scFresh.scrollTop) : -1
+    const freshMaxScroll = scFresh ? Math.round(scFresh.scrollHeight - scFresh.clientHeight) : 0
+
+    // 在第四篇上点开超宽 mermaid 的大图查看：必须完整装下视口并居中，不再固定 100% 展示左上角
+    let lightboxCheck = { error: '找不到 mermaid 全屏按钮' }
+    const expandBtn = document.querySelector('.at-mermaid__expand')
+    if (expandBtn) {
+      expandBtn.click()
+      await new Promise(r => setTimeout(r, 700))
+      const vp = document.querySelector('.lightbox__viewport')
+      const svg = document.querySelector('.lightbox__svg svg')
+      if (vp && svg) {
+        const vr = vp.getBoundingClientRect()
+        const sr = svg.getBoundingClientRect()
+        const leftGap = sr.left - vr.left
+        const rightGap = vr.right - sr.right
+        const topGap = sr.top - vr.top
+        const bottomGap = vr.bottom - sr.bottom
+        lightboxCheck = {
+          fitsInside: leftGap >= -1 && rightGap >= -1 && topGap >= -1 && bottomGap >= -1,
+          centeredX: Math.abs(leftGap - rightGap) <= 4,
+          centeredY: Math.abs(topGap - bottomGap) <= 4,
+          leftGap: Math.round(leftGap),
+          rightGap: Math.round(rightGap),
+          topGap: Math.round(topGap),
+          bottomGap: Math.round(bottomGap),
+          percent: (document.querySelector('.at-zoom__value')?.textContent || '').trim(),
+        }
+      } else {
+        lightboxCheck = { error: '灯箱或 SVG 未渲染' }
+      }
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await new Promise(r => setTimeout(r, 300))
+    }
+
     const other = byText('第二篇')
     if (!other) return { error: '找不到第二篇', before }
     dbl(other)
@@ -425,6 +475,9 @@ try {
       before: Math.round(before),
       after,
       maxScroll: Math.round(maxScroll),
+      freshScrollTop,
+      freshMaxScroll,
+      lightboxCheck,
       recordedBefore,
       restored: after > before * 0.6,
       sawSkeleton,
@@ -728,6 +781,19 @@ try {
 
   const scroll = report.scroll ?? {}
   expect(!scroll.error, '滚动恢复探针应能跑通', scroll.error)
+  expect(
+    scroll.freshMaxScroll > 300 && scroll.freshScrollTop === 0,
+    '切到没有标签记忆的新文档必须从顶部开始，不能继承上一篇的滚动位置',
+    { freshScrollTop: scroll.freshScrollTop, freshMaxScroll: scroll.freshMaxScroll },
+  )
+  expect(
+    !scroll.lightboxCheck?.error &&
+      scroll.lightboxCheck?.fitsInside &&
+      scroll.lightboxCheck?.centeredX &&
+      scroll.lightboxCheck?.centeredY,
+    'mermaid 大图查看应完整展示全图并双向居中',
+    scroll.lightboxCheck,
+  )
   expect(scroll.restored, '切标签回来应恢复到原来的阅读位置（不闪回顶部）', {
     before: scroll.before,
     after: scroll.after,

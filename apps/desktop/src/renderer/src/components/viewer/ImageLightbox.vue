@@ -44,23 +44,31 @@ const {
   reset,
   takeBackgroundClick,
 } = useZoomPan(viewportRef, contentRef, {
-  min: 0.1,
-  max: 8,
   /*
-   * 图表不能比正文里更小：正文里的 mermaid 是按内容宽度完整排版的，
-   * 一进大图就被「装下」压到 85% 会**比刚才还难读**——那正是用户说的
-   * 「大图查看看不清」。这里给 100% 下限，装不下就交给拖拽与滚轮。
-   * 图片（位图）不设下限：照片装得下才是重点。
+   * 下限给到 5%（20000px 超大图在常见窗口内也能装下并居中），不设 fitFloor：
+   * 旧实现曾把 svg 的 fitFloor 钉成 1（100%），导致大图一打开就固定 100% 卡在
+   * 左上角——流程图/树图左上角常是空白，用户打开以为图没渲染出来。
+   * 打开时先完整居中展示全貌，细节交给滚轮缩放、拖拽和「100%」按钮。
    */
-  fitFloor: () => (props.kind === 'svg' ? 1 : 0),
+  min: 0.05,
+  max: 8,
+  beforeFit: pinSvgSize,
 })
 
-/** 「适应」按钮：用户明确要看全貌，可读下限让位 */
+/** 「适应」按钮：完整装下并居中 */
 function fit(): void {
   fitZoom(24, false)
+  applySvgTransform()
 }
 
 const svgMarkup = computed(() => (props.kind === 'svg' ? (props.src ?? '') : ''))
+
+function applySvgTransform(): void {
+  const svg = contentRef.value?.querySelector('svg')
+  if (!svg) return
+  svg.style.transform = style.value.transform
+  svg.style.transformOrigin = style.value.transformOrigin
+}
 
 /**
  * mermaid 产物把根 `<svg>` 写成 `width="100%"`（配 `max-width: 原宽px`）。
@@ -74,20 +82,31 @@ const svgMarkup = computed(() => (props.kind === 'svg' ? (props.src ?? '') : '')
 function pinSvgSize(): void {
   const svg = contentRef.value?.querySelector('svg')
   if (!svg) return
-  const box = svg.getAttribute('viewBox')
-  const size = pinSize(svg.getAttribute('width'), box)
-  if (!size) return
-  svg.setAttribute('width', String(size.width))
-  svg.setAttribute('height', String(size.height))
-  // 正文那条 max-width 会把钉好的宽度压回去，必须清掉
-  svg.style.maxWidth = 'none'
+  // 去掉正文 hover 快照可能带进来的聚焦态，避免灯箱打开时图本身被淡出
+  if (svg.classList.contains('is-focus')) {
+    svg.classList.remove('is-focus')
+    for (const el of svg.querySelectorAll('.is-hot')) el.classList.remove('is-hot')
+  }
+  if (svg.dataset.docviPinned !== '1') {
+    const box = svg.getAttribute('viewBox')
+    const size = pinSize(svg.getAttribute('width'), box)
+    if (size) {
+      svg.setAttribute('width', String(size.width))
+      svg.setAttribute('height', String(size.height))
+      svg.style.width = `${size.width}px`
+      svg.style.height = `${size.height}px`
+      // 正文那条 max-width 会把钉好的宽度压回去，必须清掉
+      svg.style.maxWidth = 'none'
+      svg.style.maxHeight = 'none'
+    }
+    svg.dataset.docviPinned = '1'
+  }
   /*
    * 变换必须落在 `<svg>` 自身，不能落在 HTML 包裹层：Chromium 对「HTML 包裹层
    * 带 transform + 内含 SVG」有绘制缺陷——`<rect>` 跟着缩放、`<text>` 不跟，
    * 放大后框和字完全错位（useZoomPan 顶部注释里有完整记录）。
    */
-  svg.style.transform = style.value.transform
-  svg.style.transformOrigin = style.value.transformOrigin
+  applySvgTransform()
 }
 
 // 开着灯箱时换了图源（连点两张图）：重新钉尺寸并适配，否则沿用上一张的比例
@@ -96,18 +115,22 @@ watch(
   async () => {
     if (!props.open) return
     await nextTick()
+    const img = contentRef.value?.querySelector('img')
+    if (img && !img.complete) {
+      await new Promise<void>(resolve => {
+        img.addEventListener('load', () => resolve(), { once: true })
+        img.addEventListener('error', () => resolve(), { once: true })
+      })
+    }
     pinSvgSize()
-    await nextTick()
     fitZoom()
+    applySvgTransform()
   },
 )
 
 // 缩放/平移变化时同步到 SVG 自身
-watch(style, value => {
-  const svg = contentRef.value?.querySelector('svg')
-  if (!svg) return
-  svg.style.transform = value.transform
-  svg.style.transformOrigin = value.transformOrigin
+watch(style, () => {
+  applySvgTransform()
 })
 
 function close(): void {
@@ -172,8 +195,8 @@ watch(
       }
       // SVG 先钉死尺寸再算适应：百分比宽度在 max-content 容器里没有参照
       pinSvgSize()
-      await nextTick()
       fitZoom()
+      applySvgTransform()
       /*
        * ⚠️ 焦点必须落在**容器**（tabindex="-1"）上，不能落在关闭按钮上。
        *
@@ -357,12 +380,19 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
 .lightbox__content {
   transform-origin: 0 0;
   width: max-content;
+  /*
+   * SVG 的 transform 挂在 <svg> 自身而非此容器：缩小居中时容器未变换的盒模型
+   * 仍盖在左上角大片空白处。关掉包裹层指针命中，只让实际图片 / SVG 接事件，
+   * 这样点到缩放后图表以外的任何空白处都能正确关闭灯箱。
+   */
+  pointer-events: none;
   /* 拖拽是这里的主动作，任何位置都不该出选区（拖完满屏蓝底） */
   user-select: none;
 }
 
 .lightbox__img {
   display: block;
+  pointer-events: auto;
   /* 防止超大图在 100% 下把内存打爆：只做上限约束，不参与缩放计算 */
   max-width: none;
   user-select: none;
@@ -371,10 +401,12 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
 
 .lightbox__svg {
   display: block;
+  pointer-events: none;
 }
 
 .lightbox__svg :deep(svg) {
   display: block;
+  pointer-events: auto;
   max-width: none !important;
   max-height: none !important;
   /*

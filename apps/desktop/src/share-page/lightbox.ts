@@ -30,7 +30,7 @@ interface LightboxState {
   ty: number
 }
 
-const MIN_SCALE = 0.1
+const MIN_SCALE = 0.05
 const MAX_SCALE = 8
 
 let state: LightboxState | null = null
@@ -58,10 +58,14 @@ function pinSvgSize(svg: SVGSVGElement): void {
 
   const width = isAbsolute ? Number.parseFloat(declared) : vw
   if (!Number.isFinite(width) || width <= 0) return
+  const height = (width * vh) / vw
   svg.setAttribute('width', String(width))
-  svg.setAttribute('height', String((width * vh) / vw))
+  svg.setAttribute('height', String(height))
+  svg.style.width = `${width}px`
+  svg.style.height = `${height}px`
   // 正文那条 max-width 会把钉好的宽度压回去
   svg.style.maxWidth = 'none'
+  svg.style.maxHeight = 'none'
 }
 
 function applyTransform(svg: SVGSVGElement): void {
@@ -97,8 +101,8 @@ function fit(svg: SVGSVGElement, viewport: HTMLElement): void {
   const scaledW = cw * scale
   const scaledH = ch * scale
   // 装得下就居中，装不下的那一轴贴边（居中会把两头都挤出视口）
-  state.tx = scaledW <= box.w - padding * 2 ? (box.w - scaledW) / 2 : padding
-  state.ty = scaledH <= box.h - padding * 2 ? (box.h - scaledH) / 2 : padding
+  state.tx = scaledW <= box.w - padding * 2 + 0.5 ? (box.w - scaledW) / 2 : padding
+  state.ty = scaledH <= box.h - padding * 2 + 0.5 ? (box.h - scaledH) / 2 : padding
   applyTransform(svg)
 }
 
@@ -115,7 +119,7 @@ function zoomAt(svg: SVGSVGElement, next: number, anchorX: number, anchorY: numb
 
 /** 生成灯箱 DOM 并挂上交互；返回关闭函数 */
 function open(markup: string, title: string): void {
-  if (state) close()
+  if (state) closeLightbox()
 
   const root = document.createElement('div')
   root.className = 'share-lightbox doc-surface'
@@ -187,9 +191,10 @@ function open(markup: string, title: string): void {
   let startedOnBackground = false
 
   const onWheel = (event: WheelEvent): void => {
+    event.preventDefault()
+    if (!state) return
     const next = state.scale * Math.exp(-event.deltaY * 0.0015)
     if (clamp(next) === state.scale) return
-    event.preventDefault()
     const rect = viewport.getBoundingClientRect()
     zoomAt(svg, next, event.clientX - rect.left, event.clientY - rect.top)
   }
@@ -270,7 +275,7 @@ function open(markup: string, title: string): void {
     link.href = href
     link.download = `${(title || 'diagram').trim()}.svg`
     link.click()
-    URL.revokeObjectURL(href)
+    setTimeout(() => URL.revokeObjectURL(href), 1000)
   })
   closeBtn.addEventListener('click', () => closeLightbox())
 

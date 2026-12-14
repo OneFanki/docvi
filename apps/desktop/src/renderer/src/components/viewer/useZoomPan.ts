@@ -1,6 +1,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Ref } from 'vue'
 
+import { computeFitTransform, computeResetTransform } from './svg-size'
+
 /**
  * useZoomPan —— 画布类组件的滚轮缩放 + 拖拽平移（流程图 / 状态机 / 表关系图共用）。
  *
@@ -26,15 +28,13 @@ export interface ZoomPanOptions {
   /** 最大缩放（缺省 3） */
   max?: number
   /**
-   * 「适应」的可读下限（缺省 0 = 不设限）。
+   * 「适应」的可读下限（缺省 0 = 不设限，优先完整展示全图并居中）。
    *
-   * 内容远大于视口时，纯「装下」会算出 40% 这类比例——图是完整了但字读不了。
-   * 设为 0.6 后，fit 至少保留 60%，超出的部分交给拖拽/滚轮（本组件本来就支持平移）。
-   * 图表类内容（小字 + 密集标注）必须给下限；纯色块类可以不给。
-   *
-   * 传函数表示下限随内容类型变化（灯箱里图片要「装下」、SVG 图不能比正文里更小）。
+   * 传函数表示下限随内容类型变化。
    */
   fitFloor?: number | (() => number)
+  /** 每次测量内容尺寸（fit / reset）前执行，供宿主先把 SVG 钉成真实 viewBox 尺寸 */
+  beforeFit?: () => void
 }
 
 export function useZoomPan(
@@ -103,68 +103,58 @@ export function useZoomPan(
   }
 
   /** 按视口尺寸把内容居中（缩放保持 1） */
-  function reset() {
+  function reset(padding = 24) {
     const viewport = viewportRef.value
     const content = contentRef.value
     if (!viewport || !content) {
+      scale.value = 1
       tx.value = 0
       ty.value = 0
       return
     }
-    scale.value = 1
+    options.beforeFit?.()
     const box = contentBox(viewport)
-    tx.value = Math.max(0, (box.w - content.offsetWidth) / 2)
-    ty.value = Math.max(0, (box.h - content.offsetHeight) / 2)
+    const next = computeResetTransform({
+      contentW: content.offsetWidth,
+      contentH: content.offsetHeight,
+      viewportW: box.w,
+      viewportH: box.h,
+      padding,
+    })
+    scale.value = next.scale
+    tx.value = next.tx
+    ty.value = next.ty
     // 「回到默认」= 恢复自动跟随容器，不算手动调整
     touched = false
   }
 
   /**
-   * 缩放到刚好装下（全屏时调用；超大图会缩到 min 为止）。
+   * 缩放到刚好装下并居中（超大图会缩到 min 为止）。
    *
-   * `honorFloor = false` 用于「适应」按钮：用户点它就是要看全貌，此时可读下限
-   * 该让位。打开时的自动适配保留下限——一进来就把图缩成看不清的比例，
-   * 等于「大图查看」比正文还小。
+   * `honorFloor = false` 用于「适应」按钮：用户点它就是要看全貌，此时可读下限让位。
    */
   function fit(padding = 24, honorFloor = true) {
     const viewport = viewportRef.value
     const content = contentRef.value
     if (!viewport || !content) return
-    const cw = content.offsetWidth
-    const ch = content.offsetHeight
+    options.beforeFit?.()
     const box = contentBox(viewport)
-    // 布局未就绪时**跳过**，不要用一个瞬态尺寸算缩放：
-    // 内嵌宿主会把内容先按 0 / 极小宽度排一帧（实测 cw=30、vw=0），
-    // 用它算出 30%（最小档）并覆盖了正确的 72%（2026-10-19 实测）。
-    if (cw < 40 || ch < 40 || box.w < 80 || box.h < 80) return
-    // 内容允许占据的区域：内容区再各留一圈视觉留白
-    const vw = Math.max(0, box.w - padding * 2)
-    const vh = Math.max(0, box.h - padding * 2)
-    // ⚠️ 上限必须夹到 1：内容比视口窄时 vw/cw 会远大于 1，单看图宽会算出 116%，
-    // 结果高度方向被裁掉（2026-10-19 实测）。「适应」的语义是「装下」，不是「填满」。
-    // 下限 = fitFloor：装下所需比例低于可读阈值时，宁可装不下也要保住字。
-    const computed = Math.min(1, clamp(Math.min(vw / cw, vh / ch)))
-    scale.value = honorFloor ? Math.max(computed, Math.min(1, floorOf())) : computed
-    /*
-     * 分轴决定居中还是贴边：哪一轴装得下就居中，装不下的那一轴贴边（贴边才
-     * 看得到内容起点；居中会把两头都挤出视口）。
-     *
-     * 旧实现是「两轴都装下才居中，否则**两轴都**贴左上」。长流程图最常见的情形
-     * 就是「高度超出、横向留一大片空白」——那时横向明明放得下，却被连累贴左，
-     * 图挤在左边、右边全空（用户实测截图）。分轴之后各管各的。
-     *
-     * 平移量相对**内容区**（不含 padding）算：内容元素本身排在 padding 内侧，
-     * 用含 padding 的 clientWidth 去算居中，两侧留白会差出两倍 padding
-     * ——探针实测「左 619 / 右 606」，差的 13px 就是画布的 `padding: 0.4rem`。
-     * 居中的两个边界都在内容区内，所以直接用 (box.w - 缩放后宽度) / 2；
-     * 装不下时贴内容区左缘再让出 `padding`。
-     */
-    const scaledW = cw * scale.value
-    const scaledH = ch * scale.value
-    tx.value = scaledW <= vw ? (box.w - scaledW) / 2 : padding
-    ty.value = scaledH <= vh ? (box.h - scaledH) / 2 : padding
-    // 程序自动适配**不算**手动调整：否则布局中间态算出的比例会被锁死，
-    // ResizeObserver 之后再也不重算（2026-10-19 实测缩到 50% 而正确值是 72%）。
+    const next = computeFitTransform({
+      contentW: content.offsetWidth,
+      contentH: content.offsetHeight,
+      viewportW: box.w,
+      viewportH: box.h,
+      padding,
+      min,
+      max,
+      fitFloor: honorFloor ? floorOf() : 0,
+    })
+    if (!next) return
+    scale.value = next.scale
+    tx.value = next.tx
+    ty.value = next.ty
+    // 「适应」恢复自动跟随窗口尺寸
+    touched = false
   }
 
   function zoomBy(factor: number) {
@@ -309,6 +299,8 @@ export function useZoomPan(
     const viewport = viewportRef.value
     if (!viewport || viewport === boundViewport) return
     unbind()
+    // 每次打开新视口重置手势标记，避免沿用上一次关闭前的缩放/平移锁
+    touched = false
     boundViewport = viewport
     viewport.addEventListener('wheel', onWheel, { passive: false })
     viewport.addEventListener('pointerdown', onPointerDown)
@@ -343,6 +335,11 @@ export function useZoomPan(
   }
 
   function unbind(): void {
+    if (dragging.value) {
+      dragging.value = false
+      pointerId = -1
+      lockSelection(false)
+    }
     const viewport = boundViewport
     if (!viewport) return
     viewport.removeEventListener('wheel', onWheel)
@@ -359,8 +356,11 @@ export function useZoomPan(
     boundViewport = null
   }
 
-  // viewport 是模板里刚渲染出来的 DOM：等本轮 DOM 更新后再取
-  watch(viewportRef, () => bind())
+  // viewport 挂载时绑定，关闭卸载（v-if 切假）时立即释放监听与定时器
+  watch(viewportRef, viewport => {
+    if (viewport) bind()
+    else unbind()
+  })
 
   onMounted(bind)
 
