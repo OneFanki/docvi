@@ -71,15 +71,21 @@ export function createServiceManager(entryPath: string): ServiceManager {
   const listeners = new Set<(state: ServiceRuntimeState) => void>()
   let seq = 0
   let restartCount = 0
-  let readyWaiters: Array<(state: ServiceRuntimeState) => void> = []
+  let restartTimer: NodeJS.Timeout | null = null
+  const readyWaiters = new Set<(state: ServiceRuntimeState) => void>()
   let stopped = false
+
+  const clearRestartTimer = (): void => {
+    if (restartTimer) {
+      clearTimeout(restartTimer)
+      restartTimer = null
+    }
+  }
 
   const notify = (): void => {
     for (const listener of listeners) listener(current)
-    if (current.running && readyWaiters.length) {
-      const waiters = readyWaiters
-      readyWaiters = []
-      for (const resolve of waiters) resolve(current)
+    if (current.running && readyWaiters.size) {
+      for (const resolve of [...readyWaiters]) resolve(current)
     }
   }
 
@@ -153,10 +159,11 @@ export function createServiceManager(entryPath: string): ServiceManager {
       if (stopped || !config) return
       const delay = Math.min(1000 * 2 ** restartCount, 10_000)
       restartCount += 1
-      setTimeout(() => {
+      clearRestartTimer()
+      restartTimer = setTimeout(() => {
+        restartTimer = null
         if (stopped) return
         spawn()
-        if (config) send({ type: 'init', config })
       }, delay)
     })
     send({ type: 'init', config })
@@ -165,9 +172,17 @@ export function createServiceManager(entryPath: string): ServiceManager {
   const ready = (): Promise<ServiceRuntimeState> => {
     if (current.running) return Promise.resolve(current)
     return new Promise<ServiceRuntimeState>(resolve => {
-      readyWaiters.push(resolve)
-      // 启动失败的兜底：不能让 await 永远挂着
-      setTimeout(() => resolve(current), 6000)
+      let settled = false
+      const finish = (state: ServiceRuntimeState): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        readyWaiters.delete(finish)
+        resolve(state)
+      }
+      // 启动失败的兜底：不能让 await 永远挂着；无论超时还是就绪都要清掉计时器并摘除 waiter
+      const timer = setTimeout(() => finish(current), 6000)
+      readyWaiters.add(finish)
     })
   }
 
@@ -193,6 +208,7 @@ export function createServiceManager(entryPath: string): ServiceManager {
 
   const restart = async (): Promise<ServiceRuntimeState> => {
     stopped = true
+    clearRestartTimer()
     if (child) {
       send({ type: 'shutdown' })
       // 等一小会儿再强杀：服务进程收尾要关 HTTP 连接
@@ -217,6 +233,7 @@ export function createServiceManager(entryPath: string): ServiceManager {
 
   const manager: ServiceManager = {
     start(next) {
+      clearRestartTimer()
       config = next
       spawn()
     },
@@ -244,6 +261,8 @@ export function createServiceManager(entryPath: string): ServiceManager {
     ready,
     stop() {
       stopped = true
+      clearRestartTimer()
+      for (const resolve of [...readyWaiters]) resolve(current)
       send({ type: 'shutdown' })
       child?.kill()
       child = null

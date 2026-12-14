@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync, realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
 
 import {
   BUILTIN_APPEARANCE,
@@ -10,6 +10,8 @@ import {
 import type { AppSettings, ShareTheme } from '@docvi/shared'
 
 import type { PluginRecord } from '@docvi/plugin-api'
+
+import { isPathInside } from './content.ts'
 
 /**
  * 把「应用当前的外观」整理成分享页要用的主题快照。
@@ -48,10 +50,16 @@ export function shareThemeFromSettings(
   }
 }
 
-/** 读插件主题 token 表；读不到就是空表（退回内置基底，不阻断分享） */
+/** 读插件主题 token 表；读不到或越出插件目录就是空表（退回内置基底，不阻断分享） */
 function readTokens(dir: string, relPath: string): Record<string, string> {
   try {
-    return sanitizeThemeTokens(JSON.parse(readFileSync(join(dir, relPath), 'utf8')))
+    if (!relPath || relPath.includes('\0')) return {}
+    const rootReal = realpathSync(resolve(dir))
+    const target = resolve(rootReal, relPath)
+    if (!isPathInside(target, rootReal)) return {}
+    const targetReal = realpathSync(target)
+    if (!isPathInside(targetReal, rootReal)) return {}
+    return sanitizeThemeTokens(JSON.parse(readFileSync(targetReal, 'utf8')))
   } catch {
     return {}
   }

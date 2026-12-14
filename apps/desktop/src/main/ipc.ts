@@ -1,5 +1,6 @@
 import { ipcMain, dialog, BrowserWindow, app, net, shell } from 'electron'
-import { readFileSync, statSync } from 'node:fs'
+import { statSync } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
 
 import {
@@ -36,7 +37,7 @@ import { copyFilesToClipboard } from './fs-clipboard.ts'
 import { exportDocument, revealLastExport } from './export-doc.ts'
 import { clearDraft, readDraft, writeDoc, writeDraft } from './fs-write.ts'
 import { copyEntry, createEntry, moveEntry, renameEntry, resolveForTrash } from './fs-ops.ts'
-import { importImage } from './image-import.ts'
+import { importImage, importImageBytes, MAX_IMAGE_BYTES } from './image-import.ts'
 import type { FileWatcher } from './fs-watch.ts'
 import type { LocalAssetRegistry } from './local-assets.ts'
 import { toView, type PluginStore } from './plugin-store.ts'
@@ -77,6 +78,15 @@ function ok<T>(data: T): Result<T> {
 
 function fail(code: ErrorCode, message: string): Result<never> {
   return { ok: false, error: { code, message } }
+}
+
+function hasErrorCode(error: unknown): boolean {
+  return (
+    error !== null &&
+    typeof error === 'object' &&
+    'code' in error &&
+    isErrorCode((error as { code?: unknown }).code)
+  )
 }
 
 function toFailure(error: unknown): Result<never> {
@@ -168,7 +178,7 @@ export function registerIpc(
         }
         const done = await downloadUpdate(asset, version, progress => {
           for (const window of BrowserWindow.getAllWindows()) {
-            window.webContents.send(IPC.appUpdateProgress, progress)
+            if (!window.isDestroyed()) window.webContents.send(IPC.appUpdateProgress, progress)
           }
         })
         return ok(done)
@@ -242,7 +252,7 @@ export function registerIpc(
       if (!statSync(root).isDirectory()) return fail('E_INVALID', '路径不是目录')
       return ok(addWorkspaceRoot(root))
     } catch (error) {
-      if (isErrorCode(error)) return toFailure(error)
+      if (hasErrorCode(error)) return toFailure(error)
       return fail('E_INVALID', `目录不可读：${root}`)
     }
   })
@@ -254,7 +264,7 @@ export function registerIpc(
       if (!statSync(root).isDirectory()) return fail('E_INVALID', '路径不是目录')
       return ok(probeWorkspace(root))
     } catch (error) {
-      if (isErrorCode(error)) return toFailure(error)
+      if (hasErrorCode(error)) return toFailure(error)
       return fail('E_INVALID', `目录不可读：${root}`)
     }
   })
@@ -312,13 +322,13 @@ export function registerIpc(
     }
   })
 
-  ipcMain.handle(IPC.docRead, (_event, workspaceId: unknown, path: unknown) => {
+  ipcMain.handle(IPC.docRead, async (_event, workspaceId: unknown, path: unknown) => {
     try {
       if (typeof workspaceId !== 'string') return fail('E_INVALID', 'workspaceId 必须是字符串')
       if (typeof path !== 'string' || !path) return fail('E_INVALID', 'path 必须是非空字符串')
       const entry = store.find(workspaceId)
       if (!entry) return fail('E_NOT_FOUND', '工作区不存在')
-      const doc = readDoc(entry.root, path)
+      const doc = await readDoc(entry.root, path)
       // 工作区内打开的文档也进 macOS「最近使用」；重复路径由系统去重
       if (process.platform === 'darwin') app.addRecentDocument(doc.absolutePath)
       return ok(doc)
@@ -404,7 +414,7 @@ export function registerIpc(
    * 目录：打开目录本身；文件：在父目录里选中它（Windows `showItemInFolder`，
    * macOS 是 Finder 里选中，Linux 多数文件管理器表现为打开父目录）。
    */
-  ipcMain.handle(IPC.fsRevealInFolder, (_event, workspaceId: unknown, relPath: unknown) => {
+  ipcMain.handle(IPC.fsRevealInFolder, async (_event, workspaceId: unknown, relPath: unknown) => {
     try {
       if (typeof workspaceId !== 'string') return fail('E_INVALID', 'workspaceId 必须是字符串')
       if (typeof relPath !== 'string' || !relPath) {
@@ -413,8 +423,12 @@ export function registerIpc(
       const entry = store.find(workspaceId)
       if (!entry) return fail('E_NOT_FOUND', '工作区不存在')
       const target = resolveInside(entry.root, relPath)
-      if (statSync(target).isDirectory()) shell.openPath(target)
-      else shell.showItemInFolder(target)
+      if (statSync(target).isDirectory()) {
+        const error = await shell.openPath(target)
+        if (error) return fail('E_IO', error)
+      } else {
+        shell.showItemInFolder(target)
+      }
       return ok(null)
     } catch (error) {
       return toFailure(error)
@@ -547,13 +561,16 @@ export function registerIpc(
         const source = picked.canceled ? null : (picked.filePaths[0] ?? null)
         if (!source) return ok(null)
 
-        const bytes = readFileSync(source)
+        const info = await stat(source)
+        if (!info.isFile()) return fail('E_INVALID', '目标不是文件')
+        if (info.size === 0) return fail('E_INVALID', '图片内容为空')
+        if (info.size > MAX_IMAGE_BYTES) return fail('E_TOO_LARGE', '图片超过 32MB 上限')
+        const bytes = await readFile(source)
         return ok(
-          importImage(entry.root, {
-            workspaceId,
+          importImageBytes(entry.root, {
             docRelPath,
             name: basename(source),
-            data: bytes.toString('base64'),
+            bytes,
           }),
         )
       } catch (error) {
@@ -578,12 +595,12 @@ export function registerIpc(
     return ok(picked.canceled ? null : (picked.filePaths[0] ?? null))
   })
 
-  ipcMain.handle(IPC.fileRead, (_event, absolutePath: unknown) => {
+  ipcMain.handle(IPC.fileRead, async (_event, absolutePath: unknown) => {
     try {
       if (typeof absolutePath !== 'string' || !absolutePath) {
         return fail('E_INVALID', 'absolutePath 必须是非空字符串')
       }
-      const doc = readStandaloneDoc(absolutePath)
+      const doc = await readStandaloneDoc(absolutePath)
       // macOS「最近使用」/ File → Open Recent 的数据源；其它平台是空操作
       if (process.platform === 'darwin') app.addRecentDocument(doc.absolutePath)
       /*
@@ -782,7 +799,7 @@ export function registerIpc(
   // 用 getAllWindows 而不是注入 mainWindow：ipc.ts 不该知道「哪个窗口是主窗口」。
   settings.onExternalChange(next => {
     for (const window of BrowserWindow.getAllWindows()) {
-      window.webContents.send(IPC.settingsChanged, next)
+      if (!window.isDestroyed()) window.webContents.send(IPC.settingsChanged, next)
     }
   })
 
@@ -977,7 +994,8 @@ export function registerIpc(
     try {
       // 日志落在数据目录：先确保目录存在，否则 shell.openPath 会静默失败
       const dir = app.getPath('userData')
-      await shell.openPath(dir)
+      const error = await shell.openPath(dir)
+      if (error) return fail('E_IO', error)
       return ok(null)
     } catch (error) {
       return toFailure(error)

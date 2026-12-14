@@ -146,6 +146,37 @@ test('入口路径非法时跳过而不是带着 .. 去下载', () => {
   )
 })
 
+test('主题插件的 contributes.themes[].tokens 一并纳入下载清单且拦截越级路径', () => {
+  const files = artifactFiles(
+    {
+      entry: 'dist/index.js',
+      styles: ['dist/theme.css'],
+      contributes: {
+        themes: [
+          { id: 'nord', tokens: 'themes/nord.json' },
+          { id: 'dup', tokens: 'themes/nord.json' },
+          { id: 'evil', tokens: '../outside.json' },
+        ],
+      },
+    },
+    'https://raw.githubusercontent.com/o/r/v1/plugin.json',
+  )
+  assert.deepEqual(files, [
+    {
+      path: 'dist/index.js',
+      url: 'https://raw.githubusercontent.com/o/r/v1/dist/index.js',
+    },
+    {
+      path: 'dist/theme.css',
+      url: 'https://raw.githubusercontent.com/o/r/v1/dist/theme.css',
+    },
+    {
+      path: 'themes/nord.json',
+      url: 'https://raw.githubusercontent.com/o/r/v1/themes/nord.json',
+    },
+  ])
+})
+
 /* ---------- 错误页识别 ---------- */
 
 test('404 页 / 登录墙被识别成 HTML，不会当成插件代码写盘', () => {

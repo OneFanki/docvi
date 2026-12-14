@@ -174,13 +174,15 @@ test('安装脚本：等待循环的输出走文件，不靠管道字面串', ()
   assert.match(script, /del "%PIDFILE%"/, '每轮读完要删，避免残留影响下一轮')
 })
 
-test('安装脚本：路径里的引号被转义（否则会截断参数）', () => {
+test('安装脚本：路径里的引号与百分号都被转义（防止截断参数或展开环境变量）', () => {
   const script = buildWindowsInstallScript({
     pid: 7,
-    installerPath: 'C:\\Temp\\a "quoted" name.exe',
-    appExePath: 'C:\\app.exe',
+    installerPath: 'C:\\Temp\\100%\\a "quoted" name.exe',
+    appExePath: 'C:\\Users\\%TEMP%\\app.exe',
   })
   assert.ok(script.includes('""quoted""'), '引号必须双写')
+  assert.ok(script.includes('100%%'), 'installerPath 中的 % 必须转义为 %%')
+  assert.ok(script.includes('%%TEMP%%'), 'appExePath 中的 % 必须转义为 %%')
 })
 
 test('资产地址只接受可信域（重定向到别处一律拒绝）', () => {

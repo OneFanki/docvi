@@ -39,7 +39,7 @@ function statOrNull(path: string): { mtimeMs: number; size: number } | null {
 
 export function writeDoc(request: WriteDocRequest): WriteDocResult {
   const { absolutePath, text, baseMtime, force } = request
-  if (text.length > MAX_WRITE_BYTES) {
+  if (Buffer.byteLength(text, 'utf8') > MAX_WRITE_BYTES) {
     throw Object.assign(new Error('文档超过 20MB 上限'), { code: 'E_TOO_LARGE' })
   }
 

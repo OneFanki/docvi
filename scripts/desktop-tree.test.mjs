@@ -21,7 +21,8 @@ const {
   parentDirOf,
   rangeSelection,
 } = await import('../apps/desktop/src/renderer/src/lib/tree-selection.ts')
-const { scanTree, collectSearchCorpus } = await import('../apps/desktop/src/main/content.ts')
+const { scanTree, collectSearchCorpus, readDoc, readStandaloneDoc, isPathInside } =
+  await import('../apps/desktop/src/main/content.ts')
 
 /* ---------- 路径算术 ---------- */
 
@@ -293,5 +294,45 @@ test('collectSearchCorpus：树里被排除的内容也搜不到', async () => {
     assert.deepEqual(paths, ['keep.md'], 'exclude 的目录不进检索语料')
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('scanTree / readDoc / readStandaloneDoc / collectSearchCorpus：统一支持 .markdown 扩展名', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'docvi-markdown-ext-'))
+  try {
+    writeFileSync(join(root, 'guide.markdown'), '# 指南\n\n正文内容\n', 'utf8')
+    const tree = await scanTree(root)
+    assert.deepEqual(
+      tree.map(node => ({ name: node.name, path: node.path, type: node.type })),
+      [{ name: 'guide', path: 'guide.markdown', type: 'doc' }],
+    )
+
+    const doc = await readDoc(root, 'guide.markdown')
+    assert.equal(doc.title, '指南')
+    assert.match(doc.text, /正文内容/)
+
+    const standalone = await readStandaloneDoc(join(root, 'guide.markdown'))
+    assert.equal(standalone.title, '指南')
+
+    const corpus = await collectSearchCorpus(root)
+    assert.equal(corpus.fullText, true)
+    assert.deepEqual(
+      corpus.docs.map(item => item.path),
+      ['guide.markdown'],
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('isPathInside：处理盘根与 Windows 大小写不敏感', () => {
+  if (process.platform === 'win32') {
+    assert.equal(isPathInside('C:\\Docs\\a.md', 'c:\\docs'), true)
+    assert.equal(isPathInside('C:\\a.md', 'C:\\'), true)
+    assert.equal(isPathInside('C:\\Docs2\\a.md', 'C:\\Docs'), false)
+  } else {
+    assert.equal(isPathInside('/a.md', '/'), true)
+    assert.equal(isPathInside('/docs/a.md', '/docs'), true)
+    assert.equal(isPathInside('/docs2/a.md', '/docs'), false)
   }
 })

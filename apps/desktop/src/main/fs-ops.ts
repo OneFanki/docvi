@@ -1,6 +1,7 @@
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   realpathSync,
@@ -8,11 +9,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { basename, dirname, join, relative, sep } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 
 import type { FsEntryKind } from '@docvi/shared'
 
-import { resolveInside } from './content.ts'
+import { isPathInside, resolveInside } from './content.ts'
 
 /**
  * 工作区内的文件操作。
@@ -34,14 +35,20 @@ function docScaffold(name: string): string {
   return `# ${title}\n\n`
 }
 
-/** 文件名合法性：不含分隔符与控制字符，不以点开头（隐藏文件不进树） */
+/** Windows 保留设备名（含任意扩展名也非法，如 CON.md / NUL.txt） */
+const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
+
+/** 文件名合法性：不含分隔符与控制字符，不以点开头，遵守跨平台安全命名 */
 function assertName(name: string): string {
   const trimmed = name.trim()
   if (!trimmed) throw Object.assign(new Error('名字不能为空'), { code: 'E_INVALID' as const })
+  if (/[.\s]$/.test(name)) {
+    throw Object.assign(new Error('名字不能以点或空格结尾'), { code: 'E_INVALID' as const })
+  }
   if (/[/\\]/.test(trimmed)) {
     throw Object.assign(new Error('名字里不能有路径分隔符'), { code: 'E_INVALID' as const })
   }
-  if (/[<>:"|?*\0]/.test(trimmed)) {
+  if (/[<>:"|?*\p{Cc}]/u.test(trimmed)) {
     throw Object.assign(new Error('名字包含非法字符'), { code: 'E_INVALID' as const })
   }
   if (trimmed.startsWith('.')) {
@@ -49,6 +56,9 @@ function assertName(name: string): string {
   }
   if (trimmed === '.' || trimmed === '..') {
     throw Object.assign(new Error('名字非法'), { code: 'E_INVALID' as const })
+  }
+  if (WINDOWS_RESERVED_RE.test(trimmed)) {
+    throw Object.assign(new Error('名字是系统保留名称'), { code: 'E_INVALID' as const })
   }
   return trimmed
 }
@@ -85,7 +95,7 @@ function toRel(root: string, abs: string): string {
 
 /** abs 是否等于 parent 或在其之内（目录移动/复制的自包含判定） */
 function isInside(abs: string, parent: string): boolean {
-  return abs === parent || abs.startsWith(`${parent}${sep}`)
+  return isPathInside(abs, parent)
 }
 
 /**
@@ -143,7 +153,12 @@ export function renameEntry(ctx: FsOpContext, relPath: string, rawName: string):
   const name = assertName(rawName)
   const target = join(dirname(abs), name)
   if (target === abs) return relPath
-  if (existsSync(target)) {
+  // Windows / macOS 大小写不敏感文件系统上，仅改大小写（readme.md → README.md）
+  // 时 existsSync(target) 会命中原文件本身，必须放行
+  const caseOnlyRename =
+    (process.platform === 'win32' || process.platform === 'darwin') &&
+    target.toLowerCase() === abs.toLowerCase()
+  if (!caseOnlyRename && existsSync(target)) {
     throw Object.assign(new Error('目标位置已有同名条目'), { code: 'E_EXISTS' as const })
   }
   renameSync(abs, target)
@@ -154,7 +169,14 @@ export function renameEntry(ctx: FsOpContext, relPath: string, rawName: string):
 export function moveEntry(ctx: FsOpContext, relPath: string, targetDir: string): string {
   const abs = resolveInside(ctx.root, relPath)
   const dirAbs = requireDir(ctx.root, targetDir)
-  if (dirname(abs) === dirAbs) return relPath
+  const parentDir = dirname(abs)
+  if (
+    process.platform === 'win32'
+      ? parentDir.toLowerCase() === dirAbs.toLowerCase()
+      : parentDir === dirAbs
+  ) {
+    return relPath
+  }
 
   // 目录移进自己的子孙会把整棵树弄丢
   if (statSync(abs).isDirectory() && isInside(dirAbs, abs)) {
@@ -183,16 +205,22 @@ export function copyEntry(ctx: FsOpContext, relPath: string, targetDir: string):
 }
 
 function copyRecursive(from: string, to: string): void {
-  if (statSync(from).isDirectory()) {
+  const info = lstatSync(from)
+  // 跳过符号链接：防止指向根外的软链接把外部文件拷进来，也防止循环软链接无限递归
+  if (info.isSymbolicLink()) return
+  if (info.isDirectory()) {
     mkdirSync(to)
     for (const entry of readdirSync(from, { withFileTypes: true })) {
-      // 跳过点开头目录与 node_modules：复制整个文档目录时不该把 .git 一起搬
+      // 跳过点开头目录、node_modules 与符号链接
       if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
+      if (entry.isSymbolicLink()) continue
       copyRecursive(join(from, entry.name), join(to, entry.name))
     }
     return
   }
-  copyFileSync(from, to)
+  if (info.isFile()) {
+    copyFileSync(from, to)
+  }
 }
 
 /**

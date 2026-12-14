@@ -30,6 +30,8 @@ export interface SettingsStore {
   onExternalChange(listener: (settings: AppSettings) => void): () => void
   readSession(): unknown
   writeSession(value: unknown): void
+  /** 关闭文件监视句柄（应用退出前调用） */
+  close(): void
 }
 
 /** 深合并：只递归普通对象，数组与原始值直接覆盖 */
@@ -89,6 +91,7 @@ export function createSettingsStore(options: SettingsStoreOptions): SettingsStor
     const name = options.settingsFile.split(/[/\\]/).pop() ?? 'settings.json'
     mkdirSync(dir, { recursive: true })
     let timer: NodeJS.Timeout | null = null
+    let closed = false
     try {
       const watcher = watch(dir, (_event, filename) => {
         if (filename && filename !== name) return
@@ -101,10 +104,17 @@ export function createSettingsStore(options: SettingsStoreOptions): SettingsStor
           for (const listener of listeners) listener(next)
         }, 180)
       })
-      return () => {
-        if (timer) clearTimeout(timer)
+      const dispose = (): void => {
+        if (closed) return
+        closed = true
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
         watcher.close()
       }
+      watcher.on('error', dispose)
+      return dispose
     } catch {
       // 目录不可监听（权限 / 网络盘）：热加载失效，但读写仍可用
       return () => undefined
@@ -141,6 +151,10 @@ export function createSettingsStore(options: SettingsStoreOptions): SettingsStor
     },
     writeSession(value) {
       atomicWrite(options.sessionFile, `${JSON.stringify(value, null, 2)}\n`)
+    },
+    close() {
+      listeners.clear()
+      stopWatch()
     },
   }
 }

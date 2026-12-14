@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, nativeTheme, net, protocol, screen, shell } from 'electron'
 import { realpathSync, statSync } from 'node:fs'
-import { join, normalize, resolve, sep } from 'node:path'
+import { join, normalize, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { IPC, type MenuAction } from '@docvi/shared'
@@ -12,7 +12,7 @@ import { createLocalAssetRegistry, type LocalAssetRegistry } from './local-asset
 import { pruneUpdateCache, startUpdateWatcher, stopUpdateWatcher } from './update.ts'
 import { readAutostart, writeAutostart } from './autostart.ts'
 import { createFileWatcher } from './fs-watch.ts'
-import { isContentRelPath } from './content.ts'
+import { isContentRelPath, isPathInside } from './content.ts'
 import { createPluginStore, resolvePluginAsset, type PluginStore } from './plugin-store.ts'
 import { createServiceManager, serviceEntryPath } from './service.ts'
 import { createServiceBridge } from './service-bridge.ts'
@@ -300,7 +300,9 @@ function createWindow(): void {
   installNativeContextMenu(mainWindow)
 
   // 无头夹具的窗口停在屏幕外，记下来的坐标没有意义，也会污染真实会话
-  if (!HEADLESS) trackWindowState(mainWindow, windowStateFile(), displayAreas)
+  const stopTrackingWindowState = HEADLESS
+    ? null
+    : trackWindowState(mainWindow, windowStateFile(), displayAreas)
 
   /*
    * 关闭窗口的决策只在这里做：
@@ -314,6 +316,7 @@ function createWindow(): void {
   })
 
   mainWindow.on('closed', () => {
+    stopTrackingWindowState?.()
     mainWindow = null
     rendererReady = false
   })
@@ -358,7 +361,17 @@ function createWindow(): void {
    * 只允许应用自己的入口（dev server / docvi://app），外链交系统浏览器。
    */
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    const allowed = DEV_URL ? url.startsWith(DEV_URL) : url.startsWith('docvi://app/')
+    let allowed = false
+    try {
+      const target = new URL(url)
+      if (DEV_URL) {
+        allowed = target.origin === new URL(DEV_URL).origin
+      } else {
+        allowed = target.protocol === 'docvi:' && target.host === 'app'
+      }
+    } catch {
+      allowed = false
+    }
     if (allowed) return
     event.preventDefault()
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
@@ -378,13 +391,13 @@ function createWindow(): void {
  * （`appPendingPaths`）作为「已就绪」——这是命令行带文件启动能否生效的时序关键。
  */
 function flushPendingPaths(): void {
-  if (!mainWindow || !rendererReady || !pendingPaths.length) return
+  if (!mainWindow || mainWindow.isDestroyed() || !rendererReady || !pendingPaths.length) return
   const paths = pendingPaths
   pendingPaths = []
   for (const path of paths) {
     // macOS「最近使用」/ Dock 菜单的数据源；Windows/Linux 上该调用是空操作
     if (process.platform === 'darwin') app.addRecentDocument(path)
-    mainWindow.webContents.send(IPC.appOpenPath, path)
+    if (!mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.appOpenPath, path)
   }
 }
 
@@ -430,7 +443,7 @@ function takePendingPaths(): string[] {
  * 就先排队，由 `takePendingPaths` 统一冲掉。
  */
 function sendMenuAction(action: MenuAction): void {
-  if (!mainWindow) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
     pendingMenuAction = action
     if (app.isReady()) createWindow()
     return
@@ -438,8 +451,29 @@ function sendMenuAction(action: MenuAction): void {
   if (!mainWindow.isVisible()) mainWindow.show()
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.focus()
-  if (rendererReady) mainWindow.webContents.send(IPC.appMenuAction, action)
-  else pendingMenuAction = action
+  if (rendererReady && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(IPC.appMenuAction, action)
+  } else {
+    pendingMenuAction = action
+  }
+}
+
+function safeDecodeComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return null
+  }
+}
+
+function safeDecodeSegments(segments: string[]): string[] | null {
+  const decoded: string[] = []
+  for (const segment of segments) {
+    const value = safeDecodeComponent(segment)
+    if (value === null) return null
+    decoded.push(value)
+  }
+  return decoded
 }
 
 /**
@@ -453,11 +487,15 @@ function sendMenuAction(action: MenuAction): void {
  */
 function handlePluginRequest(url: URL, plugins: PluginStore): Promise<Response> | Response {
   const segments = url.pathname.split('/').filter(Boolean)
-  const pluginId = segments.shift()
-  if (!pluginId) return new Response('Not Found', { status: 404 })
-  const record = plugins.find(decodeURIComponent(pluginId))
+  const rawPluginId = segments.shift()
+  if (!rawPluginId) return new Response('Not Found', { status: 404 })
+  const pluginId = safeDecodeComponent(rawPluginId)
+  if (pluginId === null) return new Response('Bad Request', { status: 400 })
+  const record = plugins.find(pluginId)
   if (!record) return new Response('Not Found', { status: 404 })
-  const rel = segments.map(segment => decodeURIComponent(segment)).join('/')
+  const decodedSegments = safeDecodeSegments(segments)
+  if (decodedSegments === null) return new Response('Bad Request', { status: 400 })
+  const rel = decodedSegments.join('/')
   const target = resolvePluginAsset(record.dir, rel)
   if (!target) return new Response('Forbidden', { status: 403 })
   return net.fetch(pathToFileURL(target).toString())
@@ -478,7 +516,7 @@ function handlePluginRequest(url: URL, plugins: PluginStore): Promise<Response> 
  * 返回 null 表示拒绝，调用方按 403/404 回应（不区分，避免泄露存在性）。
  */
 function resolveServableFile(root: string, rel: string): string | null {
-  if (!rel) return null
+  if (!rel || rel.includes('\0')) return null
   let realRoot: string
   try {
     realRoot = realpathSync(root)
@@ -486,14 +524,14 @@ function resolveServableFile(root: string, rel: string): string | null {
     return null
   }
   const target = resolve(realRoot, rel)
-  if (target !== realRoot && !target.startsWith(realRoot + sep)) return null
+  if (!isPathInside(target, realRoot)) return null
   let real: string
   try {
     real = realpathSync(target)
   } catch {
     return null
   }
-  if (real !== realRoot && !real.startsWith(realRoot + sep)) return null
+  if (!isPathInside(real, realRoot)) return null
   try {
     if (!statSync(real).isFile()) return null
   } catch {
@@ -514,12 +552,16 @@ function resolveServableFile(root: string, rel: string): string | null {
  */
 async function handleAssetRequest(url: URL, workspaces: WorkspaceStore): Promise<Response> {
   const segments = url.pathname.split('/').filter(Boolean)
-  const workspaceId = segments.shift()
-  if (!workspaceId) return new Response('Not Found', { status: 404 })
-  const entry = workspaces.find(decodeURIComponent(workspaceId))
+  const rawWorkspaceId = segments.shift()
+  if (!rawWorkspaceId) return new Response('Not Found', { status: 404 })
+  const workspaceId = safeDecodeComponent(rawWorkspaceId)
+  if (workspaceId === null) return new Response('Bad Request', { status: 400 })
+  const entry = workspaces.find(workspaceId)
   if (!entry) return new Response('Not Found', { status: 404 })
 
-  const rel = segments.map(segment => decodeURIComponent(segment)).join('/')
+  const decodedSegments = safeDecodeSegments(segments)
+  if (decodedSegments === null) return new Response('Bad Request', { status: 400 })
+  const rel = decodedSegments.join('/')
   const real = resolveServableFile(entry.root, rel)
   if (!real) return new Response('Forbidden', { status: 403 })
   return net.fetch(pathToFileURL(real).toString())
@@ -537,12 +579,16 @@ async function handleLocalAssetRequest(
   localAssets: LocalAssetRegistry,
 ): Promise<Response> {
   const segments = url.pathname.split('/').filter(Boolean)
-  const id = segments.shift()
-  if (!id) return new Response('Not Found', { status: 404 })
-  const root = localAssets.rootOf(decodeURIComponent(id))
+  const rawId = segments.shift()
+  if (!rawId) return new Response('Not Found', { status: 404 })
+  const id = safeDecodeComponent(rawId)
+  if (id === null) return new Response('Bad Request', { status: 400 })
+  const root = localAssets.rootOf(id)
   if (!root) return new Response('Not Found', { status: 404 })
 
-  const rel = segments.map(segment => decodeURIComponent(segment)).join('/')
+  const decodedSegments = safeDecodeSegments(segments)
+  if (decodedSegments === null) return new Response('Bad Request', { status: 400 })
+  const rel = decodedSegments.join('/')
   const real = resolveServableFile(root, rel)
   if (!real) return new Response('Forbidden', { status: 403 })
   return net.fetch(pathToFileURL(real).toString())
@@ -560,7 +606,9 @@ function registerProtocol(
     if (url.host === 'local') return handleLocalAssetRequest(url, localAssets)
     if (url.host !== 'app') return new Response('Not Found', { status: 404 })
 
-    const rel = normalize(decodeURIComponent(url.pathname)).replace(/^([/\\])+/, '')
+    const decodedPath = safeDecodeComponent(url.pathname)
+    if (decodedPath === null) return new Response('Bad Request', { status: 400 })
+    const rel = normalize(decodedPath).replace(/^([/\\])+/, '')
     // 路径穿越防线：规范化后仍包含 .. 段一律拒绝
     if (rel.split(/[/\\]/).some(seg => seg === '..')) {
       return new Response('Forbidden', { status: 403 })
@@ -648,7 +696,9 @@ app.whenReady().then(() => {
   const watcher = createFileWatcher(
     path => {
       // 只推给窗口：由渲染层判断「缓冲区是否有改动」，主进程不持有编辑状态
-      mainWindow?.webContents.send(IPC.docExternalChange, path)
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(IPC.docExternalChange, path)
+      }
     },
     change => {
       /*
@@ -658,7 +708,7 @@ app.whenReady().then(() => {
        * 主进程不该假设「哪个窗口是主窗口」。多窗口时每个都要重扫自己的树。
        */
       for (const window of BrowserWindow.getAllWindows()) {
-        window.webContents.send(IPC.workspaceFilesChanged, change)
+        if (!window.isDestroyed()) window.webContents.send(IPC.workspaceFilesChanged, change)
       }
     },
     // 排除规则必须与目录扫描共用一份：否则 .git 里的写入会触发整树重扫
@@ -696,7 +746,11 @@ app.whenReady().then(() => {
     () => shareThemeFromSettings(settings.get(), plugins.list()),
   )
   // 服务状态变化 → 渲染层（启动失败、端口顺延、崩溃重启都要能被看见）
-  service.onState(state => mainWindow?.webContents.send(IPC.serviceChanged, state))
+  service.onState(state => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(IPC.serviceChanged, state)
+    }
+  })
 
   /*
    * 外壳行为（自启动 / 关闭留托盘）。
@@ -824,6 +878,7 @@ app.whenReady().then(() => {
     // 先置位：close 处理器据此放行真正的关闭（否则托盘会把退出拦下来）
     markQuitting()
     watcher.closeAll()
+    settings.close()
     trayHandle?.destroy()
     trayHandle = null
     // 服务是独立进程：不显式停掉的话会留一个后台进程占端口

@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { open, readdir, readFile, stat } from 'node:fs/promises'
+import { readdirSync, realpathSync, statSync } from 'node:fs'
+import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 
@@ -39,6 +39,59 @@ const CONTAINER_DIRS = new Set(['chapters', 'chapter', 'docs', 'pages'])
 const MAX_DOC_BYTES = 20 * 1024 * 1024
 
 const MAX_DEPTH = 16
+
+/** 异步扫描/读取的并发上限：避免单线程串行阻塞，也不至于把文件描述符打满 */
+const IO_CONCURRENCY = 24
+
+const MARKDOWN_EXT_RE = /\.(md|markdown)$/i
+
+function isMarkdownFile(name: string): boolean {
+  return MARKDOWN_EXT_RE.test(name)
+}
+
+function stripMarkdownExt(name: string): string {
+  return name.replace(MARKDOWN_EXT_RE, '')
+}
+
+/**
+ * 路径包含判定：target 是否等于 root 或在其之内。
+ *
+ * 两处跨平台边界：
+ *  1. Windows 盘符与路径大小写不敏感（`C:\Foo` 与 `c:\foo` 是同一路径）；
+ *  2. 盘根（如 `C:\` 或 `/`）自身已带 `sep`，直接拼 `+ sep` 会变成 `C:\\` 导致误判。
+ */
+export function isPathInside(target: string, root: string): boolean {
+  const normTarget = process.platform === 'win32' ? target.toLowerCase() : target
+  const normRoot = process.platform === 'win32' ? root.toLowerCase() : root
+  if (normTarget === normRoot) return true
+  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`
+  return normTarget.startsWith(prefix)
+}
+
+type Limiter = <T>(task: () => Promise<T>) => Promise<T>
+
+/** 严格有界信号量：把并发数封顶在 max，移交槽位时不释放给插队任务 */
+function createLimiter(max: number): Limiter {
+  let active = 0
+  const queue: Array<() => void> = []
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (active >= max) {
+      await new Promise<void>(resolveWaiter => queue.push(resolveWaiter))
+    } else {
+      active += 1
+    }
+    try {
+      return await task()
+    } finally {
+      const next = queue.shift()
+      if (next) {
+        next()
+      } else {
+        active -= 1
+      }
+    }
+  }
+}
 
 function naturalCompare(left: string, right: string): number {
   return left.localeCompare(right, 'zh-CN', { numeric: true })
@@ -148,20 +201,21 @@ async function scanDir(
   depth: number,
   sort: TreeSortMode,
   exclude: ReadonlySet<string>,
+  limit: Limiter,
 ): Promise<RawNode[]> {
   if (depth > MAX_DEPTH) return []
 
   let entries
   try {
-    entries = await readdir(absDir, { withFileTypes: true })
+    entries = await limit(() => readdir(absDir, { withFileTypes: true }))
   } catch {
     return []
   }
 
-  const dirs: RawNode[] = []
-  const docs: RawNode[] = []
   // manual 排序只看 order，mtime 排序只看 mtime：各取所需，别为不用的字段付钱
   const needMtime = sort === 'mtime'
+  const dirTasks: Array<Promise<RawNode>> = []
+  const docTasks: Array<Promise<RawNode>> = []
 
   for (const entry of entries) {
     const name = entry.name
@@ -172,41 +226,61 @@ async function scanDir(
       // 空目录也要进树：用户刚建好的文件夹落盘成功却被这里剔除，界面毫无
       // 变化，看起来像「创建失败」——这是 2026-10-28 修掉的误报源头。
       const dirAbs = join(absDir, name)
-      const children = await scanDir(dirAbs, rel, depth + 1, sort, exclude)
-      // 落地页取本目录直接的 index.md/索引.md/README.md（子目录里的不算）
-      const landingName = INDEX_BASENAMES.find(base =>
-        children.some(c => c.type === 'doc' && `${c.name}.md` === base),
+      dirTasks.push(
+        (async (): Promise<RawNode> => {
+          const [children, mtime] = await Promise.all([
+            scanDir(dirAbs, rel, depth + 1, sort, exclude, limit),
+            needMtime ? limit(() => mtimeOf(dirAbs)) : Promise.resolve(0),
+          ])
+          // 落地页取本目录直接的 index.md/索引.md/README.md（子目录里的不算）
+          const landingName = INDEX_BASENAMES.find(base => {
+            const expectedRel = `${rel}/${base}`
+            return children.some(c => c.type === 'doc' && c.relPath === expectedRel)
+          })
+          return {
+            name,
+            type: 'dir',
+            order: null,
+            mtime,
+            ...(landingName ? { landing: `${rel}/${landingName}` } : {}),
+            children,
+            relPath: rel,
+          }
+        })(),
       )
-      dirs.push({
-        name,
-        type: 'dir',
-        order: null,
-        mtime: needMtime ? await mtimeOf(dirAbs) : 0,
-        ...(landingName ? { landing: rel ? `${rel}/${landingName}` : landingName } : {}),
-        children,
-        relPath: rel,
-      })
-    } else if (entry.isFile() && name.toLowerCase().endsWith('.md')) {
+    } else if (entry.isFile() && isMarkdownFile(name)) {
       const absFile = join(absDir, name)
-      docs.push({
-        name: name.replace(/\.md$/i, ''),
-        type: 'doc',
-        order: needMtime ? null : await readDocOrder(absFile),
-        mtime: needMtime ? await mtimeOf(absFile) : 0,
-        children: [],
-        relPath: rel,
-      })
+      docTasks.push(
+        (async (): Promise<RawNode> => {
+          const order = needMtime ? null : await limit(() => readDocOrder(absFile))
+          const mtime = needMtime ? await limit(() => mtimeOf(absFile)) : 0
+          return {
+            name: stripMarkdownExt(name),
+            type: 'doc',
+            order,
+            mtime,
+            children: [],
+            relPath: rel,
+          }
+        })(),
+      )
     }
   }
 
+  const [dirs, docs] = await Promise.all([Promise.all(dirTasks), Promise.all(docTasks)])
+
   // 落地页排最前：它是目录自身的正文，读者点目录名就该落到它
-  const landingDoc = INDEX_BASENAMES.find(base => docs.some(d => `${d.name}.md` === base))
+  const landingDoc = INDEX_BASENAMES.find(base => {
+    const expectedRel = relDir ? `${relDir}/${base}` : base
+    return docs.some(d => d.relPath === expectedRel)
+  })
+  const landingRel = landingDoc ? (relDir ? `${relDir}/${landingDoc}` : landingDoc) : null
   const sortKey = (node: RawNode) => node.order ?? Number.MAX_SAFE_INTEGER
   const sorted = (list: RawNode[], isDocList: boolean) =>
     [...list].sort((a, b) => {
-      if (isDocList && landingDoc) {
-        const aLanding = `${a.name}.md` === landingDoc
-        const bLanding = `${b.name}.md` === landingDoc
+      if (isDocList && landingRel) {
+        const aLanding = a.relPath === landingRel
+        const bLanding = b.relPath === landingRel
         if (aLanding !== bLanding) return aLanding ? -1 : 1
       }
       if (sort === 'mtime') {
@@ -256,18 +330,13 @@ function toTreeNodes(raw: RawNode[]): TreeNode[] {
 export async function scanTree(root: string, sort: TreeSortMode = 'manual'): Promise<TreeNode[]> {
   const config = readConfig(root)
   const exclude = new Set(config?.exclude ?? [])
-  const scanned = toTreeNodes(await scanDir(root, '', 0, sort, exclude))
+  const limit = createLimiter(IO_CONCURRENCY)
+  const scanned = toTreeNodes(await scanDir(root, '', 0, sort, exclude, limit))
 
   // 无 sidebar 声明：整棵树直接作为根列表（自动扫描模式）
   if (!config?.sidebar?.length) return scanned
 
   // 有声明：按配置映射到实际目录。path 相对内容根，'.' 表示内容根本身。
-  const byPath = new Map<string, TreeNode>()
-  for (const node of scanned) {
-    byPath.set(node.path, node)
-    for (const child of node.children ?? []) byPath.set(`${node.path}/${child.name}`, child)
-  }
-
   const roots: TreeNode[] = []
   for (const entry of [...config.sidebar].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))) {
     const normalized = entry.path.replace(/^\.\/?/, '').replace(/\/+$/, '')
@@ -324,8 +393,7 @@ export function resolveInside(root: string, relPath: string): string {
   } catch {
     throw Object.assign(new Error('目标不存在'), { code: 'E_NOT_FOUND' as const })
   }
-  const rootPrefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`
-  if (targetReal !== rootReal && !targetReal.startsWith(rootPrefix)) {
+  if (!isPathInside(targetReal, rootReal)) {
     throw Object.assign(new Error('目标在内容根之外'), { code: 'E_FORBIDDEN' as const })
   }
   return targetReal
@@ -336,26 +404,26 @@ function docTitle(text: string, filePath: string): string {
   const h1 = /^#\s+(.+)$/m.exec(text)?.[1]?.trim()
   if (h1) return h1
   const base = filePath.split(/[/\\]/).pop() ?? filePath
-  return base.replace(/\.md$/i, '')
+  return stripMarkdownExt(base)
 }
 
-export function readDoc(root: string, relPath: string): DocPayload {
+export async function readDoc(root: string, relPath: string): Promise<DocPayload> {
   const abs = resolveInside(root, relPath)
-  const stat = statSync(abs)
-  if (!stat.isFile()) {
+  const info = await stat(abs)
+  if (!info.isFile()) {
     throw Object.assign(new Error('目标不是文件'), { code: 'E_INVALID' as const })
   }
-  if (stat.size > MAX_DOC_BYTES) {
+  if (info.size > MAX_DOC_BYTES) {
     throw Object.assign(new Error('文档超过 20MB 上限'), { code: 'E_TOO_LARGE' as const })
   }
-  const text = readFileSync(abs, 'utf8')
+  const text = await readFile(abs, 'utf8')
   return {
     path: relPath.replaceAll('\\', '/'),
     absolutePath: abs,
     title: docTitle(text, abs),
     text,
-    mtime: stat.mtimeMs,
-    size: stat.size,
+    mtime: info.mtimeMs,
+    size: info.size,
   }
 }
 
@@ -363,37 +431,37 @@ export function readDoc(root: string, relPath: string): DocPayload {
  * 读取工作区外的单个 Markdown 文件（拖放 / 命令行 / 文件关联）。
  *
  * 与 readDoc 的区别：这里没有「内容根」可比对，路径本身就是用户的意图，
- * 因此不做 in-root 校验；但仍要求**绝对路径且扩展名为 .md**，
+ * 因此不做 in-root 校验；但仍要求**绝对路径且扩展名为 .md / .markdown**，
  * 避免渲染进程用相对路径把任意文件读进界面。
  */
-export function readStandaloneDoc(absolutePath: string): DocPayload {
+export async function readStandaloneDoc(absolutePath: string): Promise<DocPayload> {
   if (!isAbsolute(absolutePath) || absolutePath.includes('\0')) {
     throw Object.assign(new Error('需要绝对路径'), { code: 'E_INVALID' as const })
   }
-  if (!/\.md$/i.test(absolutePath)) {
+  if (!isMarkdownFile(absolutePath)) {
     throw Object.assign(new Error('只支持 Markdown 文件'), { code: 'E_INVALID' as const })
   }
   let abs: string
   try {
-    abs = realpathSync(absolutePath)
+    abs = await realpath(absolutePath)
   } catch {
     throw Object.assign(new Error('文件不存在'), { code: 'E_NOT_FOUND' as const })
   }
-  const stat = statSync(abs)
-  if (!stat.isFile()) {
+  const info = await stat(abs)
+  if (!info.isFile()) {
     throw Object.assign(new Error('目标不是文件'), { code: 'E_INVALID' as const })
   }
-  if (stat.size > MAX_DOC_BYTES) {
+  if (info.size > MAX_DOC_BYTES) {
     throw Object.assign(new Error('文档超过 20MB 上限'), { code: 'E_TOO_LARGE' as const })
   }
-  const text = readFileSync(abs, 'utf8')
+  const text = await readFile(abs, 'utf8')
   return {
     path: abs.replaceAll('\\', '/'),
     absolutePath: abs,
     title: docTitle(text, abs),
     text,
-    mtime: stat.mtimeMs,
-    size: stat.size,
+    mtime: info.mtimeMs,
+    size: info.size,
   }
 }
 
@@ -427,47 +495,131 @@ const SEARCH_DOC_LIMIT = 512 * 1024
  */
 export const MAX_FULLTEXT_DOCS = 800
 
+interface CachedSearchDoc {
+  mtimeMs: number
+  size: number
+  text: string
+}
+
+/** 工作区级搜索语料缓存（按 mtimeMs + size 命中，保存单篇时不必重读整库） */
+const MAX_CACHED_WORKSPACES = 16
+const searchCorpusCache = new Map<string, Map<string, CachedSearchDoc>>()
+
+function workspaceCacheKey(root: string): string {
+  const normalized = resolve(root)
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+function getWorkspaceCache(key: string): Map<string, CachedSearchDoc> {
+  const existing = searchCorpusCache.get(key)
+  if (existing) {
+    // 刷新 LRU 位置
+    searchCorpusCache.delete(key)
+    searchCorpusCache.set(key, existing)
+    return existing
+  }
+  const created = new Map<string, CachedSearchDoc>()
+  searchCorpusCache.set(key, created)
+  while (searchCorpusCache.size > MAX_CACHED_WORKSPACES) {
+    const oldest = searchCorpusCache.keys().next().value
+    if (oldest !== undefined) searchCorpusCache.delete(oldest)
+  }
+  return created
+}
+
+/** 只读文件前 maxBytes 字节：20MB 大文档不必全篇读进主进程内存再截断 */
+async function readHeadUtf8(absPath: string, size: number, maxBytes: number): Promise<string> {
+  const target = Math.min(size, maxBytes)
+  if (target <= 0) return ''
+  let handle: FileHandle | null = null
+  try {
+    handle = await open(absPath, 'r')
+    const buffer = Buffer.allocUnsafe(target)
+    let offset = 0
+    while (offset < target) {
+      const { bytesRead } = await handle.read(buffer, offset, target - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    return buffer.subarray(0, offset).toString('utf8')
+  } finally {
+    await handle?.close().catch(() => {
+      // 关闭失败不影响已读到的内容
+    })
+  }
+}
+
 export async function collectSearchCorpus(root: string): Promise<SearchCorpus> {
   // 与目录树同一份 exclude：树里看不到的东西不该能被搜到，
-  // 而且这里的开销更直接——每篇都要整篇读进内存。
+  // 而且这里的开销更直接——每篇都要读进内存。
   const exclude = new Set(readConfig(root)?.exclude ?? [])
+  const limit = createLimiter(IO_CONCURRENCY)
   const paths: string[] = []
   const walk = async (absDir: string, relDir: string, depth: number): Promise<void> => {
     if (depth > MAX_DEPTH) return
     let entries
     try {
-      entries = await readdir(absDir, { withFileTypes: true })
+      entries = await limit(() => readdir(absDir, { withFileTypes: true }))
     } catch {
       return
     }
+    const subdirs: Array<Promise<void>> = []
     for (const entry of entries) {
       const name = entry.name
       const rel = relDir ? `${relDir}/${name}` : name
       if (exclude.has(rel)) continue
       if (entry.isDirectory()) {
         if (isDirExcluded(name)) continue
-        await walk(join(absDir, name), rel, depth + 1)
-      } else if (entry.isFile() && name.toLowerCase().endsWith('.md')) {
+        subdirs.push(walk(join(absDir, name), rel, depth + 1))
+      } else if (entry.isFile() && isMarkdownFile(name)) {
         paths.push(rel)
       }
     }
+    if (subdirs.length) await Promise.all(subdirs)
   }
   await walk(root, '', 0)
 
+  const cacheKey = workspaceCacheKey(root)
+
   // 大仓只回路径：读 18MB 正文再丢给索引建 10 秒，纯粹是为搜不到的正文付钱
   if (paths.length > MAX_FULLTEXT_DOCS) {
+    searchCorpusCache.delete(cacheKey)
     return { docs: paths.map(path => ({ path, text: '' })), fullText: false }
   }
 
-  const docs: SearchDoc[] = []
-  for (const path of paths) {
-    try {
-      const text = await readFile(join(root, path), 'utf8')
-      docs.push({ path, text: text.slice(0, SEARCH_DOC_LIMIT) })
-    } catch {
-      // 单篇读失败不影响整库索引
-    }
+  const wsCache = getWorkspaceCache(cacheKey)
+  const livePaths = new Set(paths)
+  for (const cachedPath of wsCache.keys()) {
+    if (!livePaths.has(cachedPath)) wsCache.delete(cachedPath)
   }
+
+  const results = await Promise.all(
+    paths.map(path =>
+      limit(async (): Promise<SearchDoc | null> => {
+        const abs = join(root, path)
+        try {
+          const info = await stat(abs)
+          if (!info.isFile()) {
+            wsCache.delete(path)
+            return null
+          }
+          const cached = wsCache.get(path)
+          if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+            return { path, text: cached.text }
+          }
+          const text = await readHeadUtf8(abs, info.size, SEARCH_DOC_LIMIT)
+          wsCache.set(path, { mtimeMs: info.mtimeMs, size: info.size, text })
+          return { path, text }
+        } catch {
+          // 单篇读失败不影响整库索引
+          wsCache.delete(path)
+          return null
+        }
+      }),
+    ),
+  )
+
+  const docs = results.filter((doc): doc is SearchDoc => doc !== null)
   return { docs, fullText: true }
 }
 
@@ -513,7 +665,7 @@ export function probeWorkspace(root: string): WorkspaceProbe {
       } catch {
         // 没有配置：不是候选
       }
-    } else if (entry.isFile() && name.toLowerCase().endsWith('.md')) {
+    } else if (entry.isFile() && isMarkdownFile(name)) {
       hasDocs = true
     }
   }

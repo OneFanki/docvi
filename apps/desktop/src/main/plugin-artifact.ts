@@ -116,22 +116,32 @@ export function safePackagePath(value: unknown): string | null {
 }
 
 /**
- * manifest 里需要下载的文件清单（入口 + 样式）。
+ * manifest 里需要下载的文件清单（入口 + 样式 + 主题令牌）。
  *
- * 只取这两个位置：插件产物就是「一颗 JS + 若干 CSS」，其余（示例文档、图标）
- * 都是仓库里的开发资源，运行时不读。少拉文件既快也少一点校验面。
+ * 只取运行期真正会读取的文件（入口 JS、样式 CSS、主题 tokens JSON），
+ * 其余（示例文档、图标）是仓库里的开发资源，运行时不读。
  */
 export function artifactFiles(
-  manifest: { entry?: unknown; styles?: unknown },
+  manifest: { entry?: unknown; styles?: unknown; contributes?: unknown },
   manifestUrl: string,
 ): ArtifactFile[] {
   const paths: string[] = []
-  const entry = safePackagePath(manifest.entry)
-  if (entry) paths.push(entry)
+  const addPath = (value: unknown): void => {
+    const path = safePackagePath(value)
+    if (path && !paths.includes(path)) paths.push(path)
+  }
+  addPath(manifest.entry)
   if (Array.isArray(manifest.styles)) {
-    for (const item of manifest.styles) {
-      const path = safePackagePath(item)
-      if (path && !paths.includes(path)) paths.push(path)
+    for (const item of manifest.styles) addPath(item)
+  }
+  if (manifest.contributes && typeof manifest.contributes === 'object') {
+    const themes = (manifest.contributes as { themes?: unknown }).themes
+    if (Array.isArray(themes)) {
+      for (const theme of themes) {
+        if (theme && typeof theme === 'object') {
+          addPath((theme as { tokens?: unknown }).tokens)
+        }
+      }
     }
   }
   const out: ArtifactFile[] = []

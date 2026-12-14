@@ -3,7 +3,7 @@ import { extname, join, relative } from 'node:path'
 
 import type { ImageImportRequest, ImageImportResult } from '@docvi/shared'
 
-import { resolveInside } from './content.ts'
+import { isPathInside, resolveInside } from './content.ts'
 
 /**
  * 图片入库：把外部图片字节落到文档同级的 `assets/`。
@@ -29,7 +29,10 @@ const IMAGE_EXTENSIONS = new Set([
 ])
 
 /** 单张图片上限：超过直接拒绝，避免把几百 MB 的文件读进内存再写一遍 */
-const MAX_IMAGE_BYTES = 32 * 1024 * 1024
+export const MAX_IMAGE_BYTES = 32 * 1024 * 1024
+
+/** 对应 MAX_IMAGE_BYTES 的 base64 有效字符数上限（每 3 字节编码为 4 字符） */
+const MAX_BASE64_CHARS = Math.ceil(MAX_IMAGE_BYTES / 3) * 4
 
 function fail(code: string, message: string): Error & { code: string } {
   return Object.assign(new Error(message), { code })
@@ -69,10 +72,16 @@ function uniquePath(dir: string, stem: string, ext: string): string {
  */
 function assetDir(root: string, docRelPath: string): string {
   const docDir = docRelPath.includes('/') ? docRelPath.slice(0, docRelPath.lastIndexOf('/')) : ''
-  const parent = docDir ? resolveInside(root, docDir) : realpathSync(root)
+  const rootReal = realpathSync(root)
+  const parent = docDir ? resolveInside(root, docDir) : rootReal
   const dir = join(parent, 'assets')
   mkdirSync(dir, { recursive: true })
-  return dir
+  const dirReal = realpathSync(dir)
+  // 防预埋的 assets 软链接逃逸到内容根外
+  if (!isPathInside(dirReal, rootReal)) {
+    throw fail('E_FORBIDDEN', '素材目录在内容根之外')
+  }
+  return dirReal
 }
 
 function toPosix(path: string): string {
@@ -93,6 +102,38 @@ function relativeFromDoc(docRelPath: string, absoluteAsset: string, root: string
   return assetRel.startsWith(`${docDir}/`) ? assetRel.slice(docDir.length + 1) : assetRel
 }
 
+export interface ImageImportBytesInput {
+  docRelPath: string
+  name: string
+  bytes: Buffer | Uint8Array
+}
+
+/** 直接把图片字节落到文档同级 assets/（本地文件选择路径用，避免 base64 往返） */
+export function importImageBytes(root: string, input: ImageImportBytesInput): ImageImportResult {
+  const rawName = input.name.trim() || 'image.png'
+  const ext = extname(rawName).toLowerCase()
+  if (!IMAGE_EXTENSIONS.has(ext)) {
+    throw fail('E_INVALID', `不支持的图片格式：${ext || '无扩展名'}`)
+  }
+
+  if (input.bytes.length === 0) throw fail('E_INVALID', '图片内容为空')
+  if (input.bytes.length > MAX_IMAGE_BYTES) {
+    throw fail('E_TOO_LARGE', '图片超过 32MB 上限')
+  }
+
+  const dir = assetDir(root, input.docRelPath)
+  const stem = safeStem(rawName.slice(0, rawName.length - ext.length), 'image')
+  const target = uniquePath(dir, stem, ext)
+  writeFileSync(target, input.bytes)
+  const stat = statSync(target)
+
+  return {
+    relPath: relativeFromDoc(input.docRelPath, target, root),
+    absolutePath: toPosix(target),
+    size: stat.size,
+  }
+}
+
 export function importImage(root: string, request: ImageImportRequest): ImageImportResult {
   const rawName = request.name.trim() || 'image.png'
   const ext = extname(rawName).toLowerCase()
@@ -104,21 +145,20 @@ export function importImage(root: string, request: ImageImportRequest): ImageImp
   const base64 = request.data.replace(/^data:[^;]+;base64,/, '')
   if (!base64) throw fail('E_INVALID', '图片内容为空')
 
+  // 先验 base64 长度再 Buffer.from，避免恶意超大字符串在解码阶段撑爆内存
+  if (base64.length > MAX_BASE64_CHARS) {
+    if (base64.length > Math.ceil(MAX_BASE64_CHARS * 1.1)) {
+      throw fail('E_TOO_LARGE', '图片超过 32MB 上限')
+    }
+    if (base64.replace(/\s+/g, '').length > MAX_BASE64_CHARS) {
+      throw fail('E_TOO_LARGE', '图片超过 32MB 上限')
+    }
+  }
+
   const bytes = Buffer.from(base64, 'base64')
-  if (bytes.length === 0) throw fail('E_INVALID', '图片内容为空')
-  if (bytes.length > MAX_IMAGE_BYTES) {
-    throw fail('E_TOO_LARGE', '图片超过 32MB 上限')
-  }
-
-  const dir = assetDir(root, request.docRelPath)
-  const stem = safeStem(rawName.slice(0, rawName.length - ext.length), 'image')
-  const target = uniquePath(dir, stem, ext)
-  writeFileSync(target, bytes)
-  const stat = statSync(target)
-
-  return {
-    relPath: relativeFromDoc(request.docRelPath, target, root),
-    absolutePath: toPosix(target),
-    size: stat.size,
-  }
+  return importImageBytes(root, {
+    docRelPath: request.docRelPath,
+    name: rawName,
+    bytes,
+  })
 }

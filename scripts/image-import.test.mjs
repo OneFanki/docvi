@@ -8,12 +8,13 @@
  *  3. 重名不覆盖（同一张图 paste 两次不该弄丢前一张）。
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-const { importImage } = await import('../apps/desktop/src/main/image-import.ts')
+const { importImage, importImageBytes, MAX_IMAGE_BYTES } =
+  await import('../apps/desktop/src/main/image-import.ts')
 
 /** 1×1 PNG（67 字节） */
 const PNG =
@@ -133,5 +134,77 @@ test('data URL 前缀会被剥离', () => {
     assert.equal(result.size, Buffer.from(PNG, 'base64').length)
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('importImageBytes：直接写入 Buffer 且超限时拒绝', () => {
+  const root = workspace()
+  try {
+    const raw = Buffer.from(PNG, 'base64')
+    const result = importImageBytes(root, {
+      docRelPath: 'docs/a.md',
+      name: 'direct.png',
+      bytes: raw,
+    })
+    assert.equal(result.relPath, 'assets/direct.png')
+    assert.deepEqual(readFileSync(join(root, 'docs/assets/direct.png')), raw)
+
+    assert.throws(
+      () =>
+        importImageBytes(root, {
+          docRelPath: 'docs/a.md',
+          name: 'big.png',
+          bytes: new Uint8Array(MAX_IMAGE_BYTES + 1),
+        }),
+      error => error.code === 'E_TOO_LARGE',
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('importImage：超长 base64 在解码前即报 E_TOO_LARGE', () => {
+  const root = workspace()
+  try {
+    const oversized = 'A'.repeat(Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 8)
+    assert.throws(
+      () =>
+        importImage(root, {
+          workspaceId: 'w',
+          docRelPath: 'a.md',
+          name: 'huge.png',
+          data: oversized,
+        }),
+      error => error.code === 'E_TOO_LARGE',
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('assets 软链接指向工作区外时拒绝写入', t => {
+  const root = workspace()
+  const outside = mkdtempSync(join(tmpdir(), 'docvi-img-outside-'))
+  try {
+    try {
+      symlinkSync(outside, join(root, 'docs', 'assets'), 'junction')
+    } catch {
+      t.skip('当前环境不支持创建符号链接')
+      return
+    }
+    assert.throws(
+      () =>
+        importImage(root, {
+          workspaceId: 'w',
+          docRelPath: 'docs/a.md',
+          name: 'escape.png',
+          data: PNG,
+        }),
+      error => error.code === 'E_FORBIDDEN',
+    )
+    assert.equal(existsSync(join(outside, 'escape.png')), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+    rmSync(outside, { recursive: true, force: true })
   }
 })

@@ -40,6 +40,8 @@ const FILE_DEBOUNCE_MS = 260
  * 又不会让用户感到延迟。
  */
 const TREE_DEBOUNCE_MS = 400
+/** 单批目录事件最多收集的路径数：防止 git checkout 等风暴下 Set 无限膨胀 */
+const MAX_PENDING_PATHS = 500
 
 export interface TreeChange {
   workspaceId: string
@@ -62,22 +64,40 @@ export function createFileWatcher(
   onTreeChange: (change: TreeChange) => void = () => undefined,
   options: FileWatcherOptions = {},
 ): FileWatcher {
-  /** key = 小写绝对路径（Windows 大小写不敏感）；value = 目录 watcher */
-  const files = new Map<string, { watcher: FSWatcher; dir: string; name: string }>()
+  /** key = 监视表主键（仅 Windows 小写归一）；value = 目录 watcher 与原始路径 */
+  const files = new Map<
+    string,
+    { watcher: FSWatcher; dir: string; name: string; absolutePath: string }
+  >()
   const fileTimers = new Map<string, NodeJS.Timeout>()
 
   /** 每个工作区一棵递归 watcher */
   const trees = new Map<string, { watcher: FSWatcher; root: string }>()
   const treePending = new Map<string, { paths: Set<string>; timer: NodeJS.Timeout }>()
 
-  const emitFile = (key: string): void => {
-    const existing = fileTimers.get(key)
-    if (existing) clearTimeout(existing)
+  const fileKey = (absolutePath: string): string =>
+    process.platform === 'win32' ? absolutePath.toLowerCase() : absolutePath
+
+  const matchesFileName = (actual: string, expected: string): boolean =>
+    process.platform === 'win32' || process.platform === 'darwin'
+      ? actual.toLowerCase() === expected.toLowerCase()
+      : actual === expected
+
+  const clearFileTimer = (key: string): void => {
+    const timer = fileTimers.get(key)
+    if (timer) {
+      clearTimeout(timer)
+      fileTimers.delete(key)
+    }
+  }
+
+  const emitFile = (key: string, absolutePath: string): void => {
+    clearFileTimer(key)
     fileTimers.set(
       key,
       setTimeout(() => {
         fileTimers.delete(key)
-        onChange(key)
+        onChange(absolutePath)
       }, FILE_DEBOUNCE_MS),
     )
   }
@@ -88,7 +108,7 @@ export function createFileWatcher(
     if (options.isRelevant && !options.isRelevant(relative)) return
     const existing = treePending.get(workspaceId)
     if (existing) {
-      existing.paths.add(relative)
+      if (existing.paths.size < MAX_PENDING_PATHS) existing.paths.add(relative)
       // 重置计时器：批次边界以「最后一次事件」为准（git checkout 会持续几百毫秒）
       clearTimeout(existing.timer)
       existing.timer = setTimeout(() => {
@@ -119,36 +139,33 @@ export function createFileWatcher(
 
   return {
     watch(absolutePath) {
-      const key = absolutePath.toLowerCase()
+      const key = fileKey(absolutePath)
       if (files.has(key)) return
       const dir = dirname(absolutePath)
-      const name = basename(absolutePath).toLowerCase()
+      const name = basename(absolutePath)
       try {
         const watcher = watch(dir, (_event, filename) => {
           // filename 在部分平台上可能为 null（目录被替换等情况），此时保守上报
-          if (filename && filename.toLowerCase() !== name) return
-          emitFile(key)
+          if (filename && !matchesFileName(String(filename), name)) return
+          emitFile(key, absolutePath)
         })
         watcher.on('error', () => {
           watcher.close()
           files.delete(key)
+          clearFileTimer(key)
         })
-        files.set(key, { watcher, dir, name })
+        files.set(key, { watcher, dir, name, absolutePath })
       } catch {
         // 目录不可监视（权限/已删除）：静默降级，不阻塞编辑
       }
     },
     unwatch(absolutePath) {
-      const key = absolutePath.toLowerCase()
+      const key = fileKey(absolutePath)
       const entry = files.get(key)
       if (!entry) return
       entry.watcher.close()
       files.delete(key)
-      const timer = fileTimers.get(key)
-      if (timer) {
-        clearTimeout(timer)
-        fileTimers.delete(key)
-      }
+      clearFileTimer(key)
     },
     watchTree(workspaceId, root) {
       if (trees.has(workspaceId)) return
@@ -164,8 +181,16 @@ export function createFileWatcher(
           emitTree(workspaceId, relative.split(sep).join('/'))
         })
         watcher.on('error', () => {
-          watcher.close()
-          trees.delete(workspaceId)
+          if (trees.has(workspaceId)) {
+            closeTree(workspaceId)
+          } else {
+            watcher.close()
+            const pending = treePending.get(workspaceId)
+            if (pending) {
+              clearTimeout(pending.timer)
+              treePending.delete(workspaceId)
+            }
+          }
         })
         trees.set(workspaceId, { watcher, root })
       } catch {

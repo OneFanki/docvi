@@ -10,11 +10,13 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import type { PluginManifest, PluginRecord } from '@docvi/plugin-api'
 import type { ErrorCode, PluginRecordView } from '@docvi/shared'
 import { validateManifest } from '@docvi/plugin-runtime'
+
+import { isPathInside } from './content.ts'
 
 /**
  * 插件发现与状态。
@@ -242,11 +244,31 @@ export function createPluginStore(options: PluginStoreOptions): PluginStore {
 
   const persist = (): void => writeState(options.stateFile, state)
 
+  /** 内存缓存：docvi://plugin/* 每个资源请求都会调 find(id)，避免每次同步扫盘 */
+  let cachedById: Map<string, PluginRecord> | null = null
+
+  const refresh = (): PluginRecord[] => {
+    const records = scanAll()
+    cachedById = new Map(records.map(record => [record.manifest.name, record]))
+    return records
+  }
+
+  const invalidate = (): void => {
+    cachedById = null
+  }
+
   return {
     builtinDir: options.builtinDir,
     userDir: options.userDir,
-    list: scanAll,
-    find: id => scanAll().find(record => record.manifest.name === id),
+    list: refresh,
+    find(id) {
+      if (!cachedById) refresh()
+      const hit = cachedById?.get(id)
+      if (hit) return hit
+      // 未命中时回退重扫一次：兼容外部手动放入插件目录的场景
+      refresh()
+      return cachedById?.get(id)
+    },
     install(sourceDir) {
       const record = loadRecord(sourceDir, 'user')
       if (!record) throw fail('E_INVALID', '该目录下没有 plugin.json / manifest.json')
@@ -255,23 +277,25 @@ export function createPluginStore(options: PluginStoreOptions): PluginStore {
       copyDir(sourceDir, target)
       state.enabled[record.manifest.name] = true
       persist()
+      invalidate()
       return { ...record, enabled: true, dir: target }
     },
     uninstall(id) {
-      const record = scanAll().find(item => item.manifest.name === id)
+      const record = refresh().find(item => item.manifest.name === id)
       if (!record) throw fail('E_NOT_FOUND', '插件不存在')
       if (record.origin === 'builtin') throw fail('E_FORBIDDEN', '内置插件不可卸载，只能停用')
       const dir = join(options.userDir, id)
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
       delete state.enabled[id]
       persist()
+      invalidate()
     },
     setEnabled(id, enabled) {
-      const record = scanAll().find(item => item.manifest.name === id)
+      const record = refresh().find(item => item.manifest.name === id)
       if (!record) throw fail('E_NOT_FOUND', '插件不存在')
       state.enabled[id] = enabled
       persist()
-      return scanAll()
+      return refresh()
     },
   }
 }
@@ -295,14 +319,14 @@ export function resolvePluginAsset(pluginDir: string, relPath: string): string |
     return null
   }
   const target = resolve(base, relPath)
-  if (target !== base && !target.startsWith(base + sep)) return null
+  if (!isPathInside(target, base)) return null
   let real: string
   try {
     real = realpathSync(target)
   } catch {
     return null
   }
-  if (real !== base && !real.startsWith(base + sep)) return null
+  if (!isPathInside(real, base)) return null
   try {
     if (!statSync(real).isFile()) return null
   } catch {

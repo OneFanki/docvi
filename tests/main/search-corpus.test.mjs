@@ -14,7 +14,7 @@
  * 一律在临时目录里造数据：AGENTS 禁止测试触碰真实用户数据目录。
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import test from 'node:test'
@@ -119,6 +119,33 @@ test('单篇超长在全文模式下按上限截断', async () => {
     assert.ok(doc)
     assert.ok(doc.text.length < huge.length, '超长正文必须截断')
     assert.ok(doc.text.length <= 512 * 1024)
+  } finally {
+    f.cleanup()
+  }
+})
+
+test('缓存感知修改与删除，并同步覆盖 .markdown 扩展名', async () => {
+  const f = fixture()
+  try {
+    f.add('a.md', '初版内容')
+    f.add('b.markdown', '保留文件')
+    const first = await collectSearchCorpus(f.root)
+    assert.equal(first.fullText, true)
+    const map1 = new Map(first.docs.map(doc => [doc.path, doc.text]))
+    assert.equal(map1.get('a.md'), '初版内容')
+    assert.equal(map1.get('b.markdown'), '保留文件')
+
+    // 修改 a.md（内容与长度变化）并删除 b.markdown
+    f.add('a.md', '修改后的新正文内容')
+    unlinkSync(join(f.root, 'b.markdown'))
+
+    const second = await collectSearchCorpus(f.root)
+    assert.equal(second.fullText, true)
+    assert.deepEqual(
+      second.docs.map(doc => doc.path),
+      ['a.md'],
+    )
+    assert.equal(second.docs[0]?.text, '修改后的新正文内容')
   } finally {
     f.cleanup()
   }

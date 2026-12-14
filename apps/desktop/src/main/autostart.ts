@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { join } from 'node:path'
 import { app } from 'electron'
 import { promisify } from 'node:util'
 
@@ -23,9 +24,13 @@ const VALUE_NAME = 'docvi'
 
 const exec = promisify(execFile)
 
+function regExePath(): string {
+  return join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe')
+}
+
 async function reg(args: string[]): Promise<{ ok: boolean; out: string }> {
   try {
-    const { stdout } = await exec('reg', args, { windowsHide: true })
+    const { stdout } = await exec(regExePath(), args, { windowsHide: true })
     return { ok: true, out: stdout }
   } catch (error) {
     return { ok: false, out: error instanceof Error ? error.message : String(error) }

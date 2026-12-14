@@ -6,7 +6,15 @@
  * 或被移丢，所以每条规则都得有断言。
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+  mkdirSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -194,5 +202,70 @@ test('删除校验：工作区根不可删，越界路径被拒', () => {
     )
   } finally {
     box.cleanup()
+  }
+})
+
+test('Windows 保留名与尾部点/空格被拒绝', () => {
+  const box = sandbox()
+  try {
+    for (const bad of [
+      'CON',
+      'con.md',
+      'NUL.md',
+      'PRN',
+      'AUX.txt',
+      'COM1.md',
+      'LPT9',
+      'foo.',
+      'foo ',
+    ]) {
+      assert.throws(
+        () => createEntry(box.ctx, '', bad, 'file'),
+        error => error.code === 'E_INVALID',
+        `应拒绝非法名称：${JSON.stringify(bad)}`,
+      )
+    }
+    // 非保留名（如 console.md / COM10.md）允许
+    assert.equal(createEntry(box.ctx, '', 'console.md', 'file'), 'console.md')
+  } finally {
+    box.cleanup()
+  }
+})
+
+test(
+  '仅改大小写重命名在 win32/darwin 上允许（readme.md -> README.md）',
+  { skip: process.platform !== 'win32' && process.platform !== 'darwin' },
+  () => {
+    const box = sandbox()
+    try {
+      writeFileSync(join(box.root, 'readme.md'), 'hello', 'utf8')
+      assert.equal(renameEntry(box.ctx, 'readme.md', 'README.md'), 'README.md')
+      assert.equal(readFileSync(join(box.root, 'README.md'), 'utf8'), 'hello')
+    } finally {
+      box.cleanup()
+    }
+  },
+)
+
+test('复制目录跳过符号链接（防止逃逸与循环递归）', t => {
+  const box = sandbox()
+  const outside = mkdtempSync(join(tmpdir(), 'docvi-fsops-outside-'))
+  try {
+    mkdirSync(join(box.root, 'src'))
+    writeFileSync(join(box.root, 'src', 'keep.md'), 'ok', 'utf8')
+    writeFileSync(join(outside, 'secret.txt'), 'secret', 'utf8')
+    try {
+      symlinkSync(outside, join(box.root, 'src', 'ext-link'), 'junction')
+    } catch {
+      t.skip('当前环境不支持创建符号链接')
+      return
+    }
+    const rel = copyEntry(box.ctx, 'src', '')
+    assert.equal(rel, 'src 2')
+    assert.equal(readFileSync(join(box.root, 'src 2', 'keep.md'), 'utf8'), 'ok')
+    assert.equal(existsSync(join(box.root, 'src 2', 'ext-link')), false)
+  } finally {
+    box.cleanup()
+    rmSync(outside, { recursive: true, force: true })
   }
 })

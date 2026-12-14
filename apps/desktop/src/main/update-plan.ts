@@ -88,7 +88,7 @@ export function safeUpdateFileName(assetName: string, version: string): string {
 }
 
 function quoteForCmd(value: string): string {
-  return `"${value.replace(/"/g, '""')}"`
+  return `"${value.replace(/%/g, '%%').replace(/"/g, '""')}"`
 }
 
 /**

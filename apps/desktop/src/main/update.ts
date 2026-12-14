@@ -644,6 +644,7 @@ const AUTO_FIRST_CHECK_MS = 8_000
 /** 之后的重复间隔；GitHub 未鉴权 API 限额 60 次/小时，6 小时足够安全 */
 const AUTO_REPEAT_CHECK_MS = 6 * 60 * 60 * 1_000
 
+let autoFirstTimer: ReturnType<typeof setTimeout> | null = null
 let autoTimer: ReturnType<typeof setInterval> | null = null
 
 /**
@@ -667,7 +668,7 @@ export function startUpdateWatcher(deps: {
   onAvailable: (result: UpdateCheckResult) => void
   log?: (message: string) => void
 }): void {
-  if (autoTimer) return
+  if (autoTimer || autoFirstTimer) return
   const log = deps.log ?? (() => {})
 
   const tick = async (): Promise<void> => {
@@ -700,12 +701,17 @@ export function startUpdateWatcher(deps: {
     }
   }
 
-  setTimeout(() => void tick(), AUTO_FIRST_CHECK_MS)
+  autoFirstTimer = setTimeout(() => {
+    autoFirstTimer = null
+    void tick()
+  }, AUTO_FIRST_CHECK_MS)
   autoTimer = setInterval(() => void tick(), AUTO_REPEAT_CHECK_MS)
 }
 
 /** 停掉后台检查（退出时用，避免定时器把进程吊住） */
 export function stopUpdateWatcher(): void {
+  if (autoFirstTimer) clearTimeout(autoFirstTimer)
+  autoFirstTimer = null
   if (autoTimer) clearInterval(autoTimer)
   autoTimer = null
 }
