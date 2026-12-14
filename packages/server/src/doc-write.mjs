@@ -74,8 +74,10 @@ function assertTargetInsideRoot(root, abs) {
     throw fail('E_IO', `目标路径不可解析：${probe}`)
   }
 
-  const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`
-  if (probeReal !== rootReal && !probeReal.startsWith(prefix)) {
+  const rootKey = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal
+  const probeKey = process.platform === 'win32' ? probeReal.toLowerCase() : probeReal
+  const prefix = rootKey.endsWith(sep) ? rootKey : `${rootKey}${sep}`
+  if (probeKey !== rootKey && !probeKey.startsWith(prefix)) {
     throw fail('E_INVALID', '目标路径经符号链接解析后落在工作区之外，已拒绝写入')
   }
 }

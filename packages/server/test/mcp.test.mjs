@@ -518,3 +518,23 @@ test('list_workspaces：标出默认落笔处，并复述优先级', async () =>
   assert.match(text, /默认落笔处/)
   assert.match(text, /用户明确指定的位置 > 项目规范约定 > 标着「默认落笔处」的那个/)
 })
+
+test('超大请求体：超限时立即销毁请求流并回 400 / -32600', async () => {
+  const { deps } = makeDeps()
+  const res = mockRes()
+  let destroyed = false
+  const req = {
+    destroy() {
+      destroyed = true
+    },
+    on(event, handler) {
+      if (event === 'data') handler(Buffer.alloc(300 * 1024, 0x61))
+      if (event === 'end') handler()
+      return req
+    },
+  }
+  await handleMcp(req, res, deps)
+  assert.equal(destroyed, true, '超限后应销毁请求流')
+  assert.equal(res.status, 400)
+  assert.equal(JSON.parse(res.body).error.code, -32600)
+})

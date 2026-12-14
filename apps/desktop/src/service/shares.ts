@@ -107,19 +107,13 @@ export function createShareStore(file: string): ShareStore {
     renameSync(tmp, file)
   }
 
-  const urlOf = (id: string, state: Pick<ServiceState, 'port' | 'lan'>): string => {
-    if (!state.port) return `/s/${id}`
-    /*
-     * 局域网开启时给出**本机在局域网里的地址**，不是 localhost。
-     * 这条链接的用途就是发给同一网络里的其它设备，localhost 在对方机器上
-     * 指向它自己，等于给了一条永远打不开的地址。
-     */
-    const host = state.lan ? (lanAddress() ?? 'localhost') : '127.0.0.1'
-    return `http://${host}:${state.port}/s/${id}`
-  }
-
   return {
     list(state) {
+      /*
+       * 局域网开启时给出**本机在局域网里的地址**，不是 localhost。
+       * 提到循环外只查一次网卡，避免每条分享重复枚举 networkInterfaces()。
+       */
+      const host = state.port ? (state.lan ? (lanAddress() ?? 'localhost') : '127.0.0.1') : null
       return shares
         .filter(item => existsSync(item.path))
         .sort((a, b) => b.createdAt - a.createdAt)
@@ -128,7 +122,7 @@ export function createShareStore(file: string): ShareStore {
           path: item.path,
           kind: item.kind,
           createdAt: item.createdAt,
-          url: urlOf(item.id, state),
+          url: host ? `http://${host}:${state.port}/s/${item.id}` : `/s/${item.id}`,
         }))
     },
     find: id => shares.find(item => item.id === id),

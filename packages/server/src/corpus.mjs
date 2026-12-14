@@ -11,19 +11,34 @@
  * 这边只服务 MCP 的只读查询，扫描规则需要为 AI 检索独立演进。
  */
 
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { closeSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
-import { EXCLUDED_DIRS, validateDocRelativePath } from './doc-paths.mjs'
+import { isExcludedName, validateDocRelativePath } from './doc-paths.mjs'
 
 const MAX_DEPTH = 16
 /** 单篇索引上限：尾部内容不会成为检索目标，读满会把内存吃穿 */
 const MAX_DOC_BYTES = 1024 * 1024
 /** 文件列表缓存时长：AI 连续调用时不必反复 walk，但内容改动能在几秒内可见 */
 const LIST_TTL_MS = 3000
+/** 文档正文索引缓存条目上限（按 mtimeMs + size 校验命中，避免每次检索同步重读磁盘） */
+const MAX_CONTENT_CACHE = 500
 
-function excluded(name) {
-  return name.startsWith('.') || EXCLUDED_DIRS.has(name)
+function isMarkdownName(name) {
+  const lower = name.toLowerCase()
+  return lower.endsWith('.md') || lower.endsWith('.markdown')
+}
+
+function pathKey(value) {
+  return process.platform === 'win32' ? value.toLowerCase() : value
+}
+
+/** 校验工作区相对路径：拒绝排除目录/点开头段与非 Markdown 扩展名 */
+function isAllowedDocRel(rel) {
+  const segments = rel.split('/').filter(Boolean)
+  if (!segments.length) return false
+  if (segments.some(seg => isExcludedName(seg))) return false
+  return isMarkdownName(segments[segments.length - 1])
 }
 
 function walk(scope, absDir, relDir, depth, out) {
@@ -37,10 +52,39 @@ function walk(scope, absDir, relDir, depth, out) {
   for (const entry of entries) {
     const rel = relDir ? `${relDir}/${entry.name}` : entry.name
     if (entry.isDirectory()) {
-      if (excluded(entry.name)) continue
+      if (isExcludedName(entry.name)) continue
       walk(scope, join(absDir, entry.name), rel, depth + 1, out)
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+    } else if (entry.isFile() && !entry.name.startsWith('.') && isMarkdownName(entry.name)) {
       out.push({ scope, relPath: rel, absolutePath: join(absDir, entry.name) })
+    }
+  }
+}
+
+/** 仅读取最多 MAX_DOC_BYTES 字节（超大文件直接拒绝，不把 4MB 先读进内存再截断） */
+function readTextFromStat(file, stat) {
+  if (!stat.isFile() || stat.size > MAX_DOC_BYTES * 4) return null
+  if (stat.size === 0) return ''
+  const bytesToRead = Math.min(stat.size, MAX_DOC_BYTES)
+  let fd = null
+  try {
+    fd = openSync(file, 'r')
+    const buffer = Buffer.allocUnsafe(bytesToRead)
+    let offset = 0
+    while (offset < bytesToRead) {
+      const read = readSync(fd, buffer, offset, bytesToRead - offset, null)
+      if (read <= 0) break
+      offset += read
+    }
+    return buffer.subarray(0, offset).toString('utf8')
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // 忽略关闭异常
+      }
     }
   }
 }
@@ -48,11 +92,24 @@ function walk(scope, absDir, relDir, depth, out) {
 /** 读文本（超限返回 null，避免把超大文件读进内存） */
 function readText(file) {
   try {
-    if (statSync(file).size > MAX_DOC_BYTES * 4) return null
-    return readFileSync(file, 'utf8').slice(0, MAX_DOC_BYTES)
+    return readTextFromStat(file, statSync(file))
   } catch {
     return null
   }
+}
+
+/** 零分配统计子串出现次数（达到上限即停，避免 split 构造大数组） */
+function countOccurrences(haystack, needle, max = 50) {
+  if (!needle) return 0
+  let count = 0
+  let pos = 0
+  while (count < max) {
+    const idx = haystack.indexOf(needle, pos)
+    if (idx < 0) break
+    count += 1
+    pos = idx + needle.length
+  }
+  return count
 }
 
 /** 文件 mtime（写入冲突判定用）；取不到返回 null */
@@ -67,7 +124,7 @@ function mtimeOf(file) {
 function titleOf(text, relPath) {
   const h1 = /^#\s+(.+)$/m.exec(text)?.[1]?.trim()
   if (h1) return h1
-  return (relPath.split('/').pop() ?? relPath).replace(/\.md$/i, '')
+  return (relPath.split('/').pop() ?? relPath).replace(/\.(?:md|markdown)$/i, '')
 }
 
 /** Markdown → 纯文本片段：去掉常见标记，折叠空白。只为「看一眼上下文」服务。 */
@@ -93,13 +150,15 @@ function snippetAt(text, token) {
   return `${start > 0 ? '…' : ''}${flat.slice(start, end)}${end < flat.length ? '…' : ''}`
 }
 
-/** 路径必须在范围根内（realpath 后再判，防符号链接逃逸） */
+/** 路径必须在范围根内（realpath 后再判，防符号链接逃逸；Windows 大小写不敏感） */
 function inside(root, candidate) {
   try {
     const rootReal = realpathSync(root)
     const targetReal = realpathSync(candidate)
-    const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`
-    if (targetReal === rootReal || targetReal.startsWith(prefix)) return targetReal
+    const rootKey = pathKey(rootReal)
+    const targetKey = pathKey(targetReal)
+    const prefix = rootKey.endsWith(sep) ? rootKey : `${rootKey}${sep}`
+    if (targetKey === rootKey || targetKey.startsWith(prefix)) return targetReal
     return null
   } catch {
     return null
@@ -111,24 +170,62 @@ function displayPath(scope, relPath) {
   return `${scope.prefix ?? ''}${relPath}`
 }
 
-/** 绝对路径 → 范围内的相对路径（realpath 后截断，防 `..` 与符号链接） */
+/** 绝对路径 → 范围内的相对路径（realpath 后用 path.relative 计算，兼容盘符根） */
 function relativeTo(scope, absolute) {
   const rootReal = realpathSync(scope.root)
-  const rel = absolute.slice(rootReal.length + 1).replaceAll('\\', '/')
-  return rel
+  return relative(rootReal, absolute).replaceAll('\\', '/')
 }
 
 export function createCorpus(listScopes) {
-  let cache = { at: 0, files: [] }
+  let cache = { key: null, at: 0, files: [] }
+  const contentCache = new Map()
 
   const scopes = () => listScopes().filter(item => item && item.root)
 
   const files = () => {
-    if (Date.now() - cache.at < LIST_TTL_MS && cache.files.length) return cache.files
+    const active = scopes()
+    const key = active.map(s => `${s.workspace}\0${s.root}\0${s.prefix ?? ''}`).join('\n')
+    if (cache.key === key && Date.now() - cache.at < LIST_TTL_MS) return cache.files
     const out = []
-    for (const scope of scopes()) walk(scope, scope.root, '', 0, out)
-    cache = { at: Date.now(), files: out }
+    for (const scope of active) walk(scope, scope.root, '', 0, out)
+    cache = { key, at: Date.now(), files: out }
     return out
+  }
+
+  /** 读取并缓存单篇索引（仅存 mtimeMs/size/title/lower；未变更时不重读磁盘） */
+  const readIndexed = (absPath, relPath) => {
+    let stat
+    try {
+      stat = statSync(absPath)
+    } catch {
+      contentCache.delete(absPath)
+      return null
+    }
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_DOC_BYTES * 4) {
+      contentCache.delete(absPath)
+      return null
+    }
+    const cached = contentCache.get(absPath)
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      contentCache.delete(absPath)
+      contentCache.set(absPath, cached)
+      return { title: cached.title, lower: cached.lower, text: null }
+    }
+    const text = readTextFromStat(absPath, stat)
+    if (!text) return null
+    const entry = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      title: titleOf(text, relPath),
+      lower: text.toLowerCase(),
+    }
+    if (contentCache.has(absPath)) contentCache.delete(absPath)
+    else if (contentCache.size >= MAX_CONTENT_CACHE) {
+      const oldest = contentCache.keys().next().value
+      if (oldest !== undefined) contentCache.delete(oldest)
+    }
+    contentCache.set(absPath, entry)
+    return { title: entry.title, lower: entry.lower, text }
   }
 
   return {
@@ -139,28 +236,32 @@ export function createCorpus(listScopes) {
 
       const scored = []
       for (const entry of files()) {
-        const text = readText(entry.absolutePath)
-        if (!text) continue
-        const lower = text.toLowerCase()
-        if (!tokens.every(token => lower.includes(token))) continue
-        const title = titleOf(text, entry.relPath)
-        const titleHit = tokens.some(token => title.toLowerCase().includes(token))
+        const indexed = readIndexed(entry.absolutePath, entry.relPath)
+        if (!indexed) continue
+        if (!tokens.every(token => indexed.lower.includes(token))) continue
+        const titleHit = tokens.some(token => indexed.title.toLowerCase().includes(token))
         // 标题命中优先；正文里首词出现次数作为次要排序，避免长文档霸榜
-        const occurrences = lower.split(tokens[0]).length - 1
+        const occurrences = countOccurrences(indexed.lower, tokens[0], 50)
         scored.push({
-          hit: {
-            workspace: entry.scope.workspace,
-            path: displayPath(entry.scope, entry.relPath),
-            title,
-            snippet: snippetAt(text, tokens[0]),
-          },
-          score: (titleHit ? 1000 : 0) + Math.min(occurrences, 50),
+          entry,
+          path: displayPath(entry.scope, entry.relPath),
+          title: indexed.title,
+          text: indexed.text,
+          score: (titleHit ? 1000 : 0) + occurrences,
         })
       }
       return scored
-        .sort((a, b) => b.score - a.score || a.hit.path.localeCompare(b.hit.path))
+        .sort((a, b) => b.score - a.score || a.path.localeCompare(b.path))
         .slice(0, limit)
-        .map(item => item.hit)
+        .map(item => {
+          const text = item.text ?? readText(item.entry.absolutePath) ?? ''
+          return {
+            workspace: item.entry.scope.workspace,
+            path: item.path,
+            title: item.title,
+            snippet: snippetAt(text, tokens[0]),
+          }
+        })
     },
 
     readDoc(path) {
@@ -172,9 +273,12 @@ export function createCorpus(listScopes) {
         for (const scope of active) {
           const abs = inside(scope.root, path)
           if (!abs) continue
+          const rel = relativeTo(scope, abs)
+          if (!isAllowedDocRel(rel)) {
+            return `路径不允许读取（仅允许非排除目录内的 Markdown 文档）：${path}`
+          }
           const text = readText(abs)
           if (text === null) return `文档不可读（超过大小上限或权限不足）：${path}`
-          const rel = relativeTo(scope, abs)
           return {
             workspace: scope.workspace,
             path: displayPath(scope, rel),
@@ -202,10 +306,20 @@ export function createCorpus(listScopes) {
         candidates.push({ scope, rel: normalized })
       }
 
+      let rejected = false
       for (const { scope, rel } of candidates) {
         if (!rel) continue
+        if (!isAllowedDocRel(rel)) {
+          rejected = true
+          continue
+        }
         const abs = inside(scope.root, resolve(scope.root, ...rel.split('/')))
         if (!abs) continue
+        const actualRel = relativeTo(scope, abs)
+        if (!isAllowedDocRel(actualRel)) {
+          rejected = true
+          continue
+        }
         const text = readText(abs)
         if (text === null) return `文档不可读（超过大小上限或权限不足）：${path}`
         return {
@@ -216,6 +330,7 @@ export function createCorpus(listScopes) {
           mtime: mtimeOf(abs),
         }
       }
+      if (rejected) return `路径不允许读取（仅允许非排除目录内的 Markdown 文档）：${path}`
       return `没有找到文档：${path}（先调用 search_docs 查找可用路径）`
     },
 

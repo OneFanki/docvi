@@ -425,7 +425,7 @@ export function dispatch(message, deps) {
   }
 }
 
-/** 读请求体（UTF-8 文本；超限即拒——超限后不再累积，仍消费剩余数据避免连接悬挂） */
+/** 读请求体（UTF-8 文本；超限即拒并销毁流，避免继续吃流量） */
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0
@@ -436,6 +436,7 @@ function readBody(req) {
       size += chunk.length
       if (size > BODY_LIMIT) {
         settled = true
+        req.destroy?.()
         reject(new Error('请求体超过大小上限'))
         return
       }

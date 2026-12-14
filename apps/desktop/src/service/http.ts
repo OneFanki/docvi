@@ -4,7 +4,8 @@ import { extname } from 'node:path'
 import type { ShareEntry, ShareTheme } from '@docvi/shared'
 
 import { dispatch, type McpDeps } from '../../../../packages/server/src/mcp.mjs'
-import { SHARE_ASSET_PREFIX } from './share.ts'
+import { SHARE_ASSET_PREFIX, SHARE_PAGE_CSP } from './share.ts'
+import type { RuntimeAsset } from './share-assets.ts'
 
 /**
  * 服务进程的 HTTP 面。
@@ -93,11 +94,19 @@ export interface HttpOptions {
    * 由调用方提供而不是在这里 resolve 路径：产物布局在 dev 与打包态不同，
    * 那是宿主的实现细节，HTTP 层只认「给个文件名，还我内容」。
    */
-  readRuntimeAsset(name: string): Buffer | null
+  readRuntimeAsset(name: string): RuntimeAsset | null
   log(level: 'info' | 'warn' | 'error', message: string): void
 }
 
-function send(res: ServerResponse, status: number, type: string, body: string | Buffer): void {
+const STATIC_ASSET_CSP = "default-src 'none'; sandbox"
+
+function send(
+  res: ServerResponse,
+  status: number,
+  type: string,
+  body: string | Buffer,
+  extraHeaders?: Record<string, string>,
+): void {
   res.writeHead(status, {
     'Content-Type': type,
     'Cache-Control': 'no-store',
@@ -105,8 +114,15 @@ function send(res: ServerResponse, status: number, type: string, body: string | 
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'SAMEORIGIN',
     'Referrer-Policy': 'no-referrer',
+    ...extraHeaders,
   })
   res.end(body)
+}
+
+function sendShareHtml(res: ServerResponse, html: string): void {
+  send(res, 200, 'text/html; charset=utf-8', html, {
+    'Content-Security-Policy': SHARE_PAGE_CSP,
+  })
 }
 
 /**
@@ -143,6 +159,7 @@ function readBody(req: IncomingMessage, limit: number): Promise<string> {
       size += chunk.length
       if (size > limit) {
         settled = true
+        req.destroy()
         reject(new Error('请求体超过大小上限'))
         return
       }
@@ -161,8 +178,9 @@ function readBody(req: IncomingMessage, limit: number): Promise<string> {
   })
 }
 
-/** 常量时间比较令牌（长度先比；两者长度不同直接拒绝） */
+/** 常量时间比较令牌（拒绝空令牌；长度不同直接拒绝） */
 function tokenMatches(header: string | undefined, token: string): boolean {
+  if (!token) return false
   const prefix = 'Bearer '
   if (!header || !header.startsWith(prefix)) return false
   const provided = header.slice(prefix.length)
@@ -234,7 +252,9 @@ export function createHttpServer(options: HttpOptions): Server {
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = req.url ?? '/'
-    const path = url.split('?')[0] ?? '/'
+    const queryIndex = url.indexOf('?')
+    const path = queryIndex >= 0 ? url.slice(0, queryIndex) : url
+    const query = queryIndex >= 0 ? new URLSearchParams(url.slice(queryIndex + 1)) : null
 
     if (path === '/health') {
       sendJson(res, 200, { ok: true, service: 'docvi' })
@@ -254,20 +274,40 @@ export function createHttpServer(options: HttpOptions): Server {
         send(res, 404, 'text/plain; charset=utf-8', '未找到')
         return
       }
-      const body = options.readRuntimeAsset(name)
-      if (!body) {
+      const asset = options.readRuntimeAsset(name)
+      if (!asset) {
         // 产物缺失是部署问题，不是「没有这个路由」：给个能看懂的提示
         send(res, 503, 'text/plain; charset=utf-8', '分享页运行时资源缺失')
         return
       }
+      const ifNoneMatch = req.headers['if-none-match']
+      const matched =
+        typeof ifNoneMatch === 'string' &&
+        (ifNoneMatch.trim() === '*' ||
+          ifNoneMatch
+            .split(',')
+            .map(tag => tag.trim().replace(/^W\//, ''))
+            .includes(asset.etag))
+      if (matched) {
+        res.writeHead(304, {
+          ETag: asset.etag,
+          'Cache-Control': 'no-cache',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+        })
+        res.end()
+        return
+      }
       res.writeHead(200, {
         'Content-Type': type,
-        // 产物文件名稳定（不带哈希），靠 no-cache 让升级后立刻生效
+        'Content-Length': asset.body.length,
+        ETag: asset.etag,
+        // 产物文件名稳定（不带哈希），靠 no-cache + ETag 既免重传又在升级后立刻生效
         'Cache-Control': 'no-cache',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
       })
-      res.end(body)
+      res.end(asset.body)
       return
     }
 
@@ -315,11 +355,12 @@ export function createHttpServer(options: HttpOptions): Server {
         res.end()
         return
       }
-      // 已通过 dispatch 的形态校验：对象且带合法 jsonrpc/method；id 可能缺省（此时
-      // 早被 dispatch 判为通知），故这里直接取属性
-      const id = (message as { id?: unknown }).id ?? null
+      const id =
+        message && typeof message === 'object' && !Array.isArray(message)
+          ? ((message as { id?: unknown }).id ?? null)
+          : null
       if (outcome.kind === 'error') {
-        sendJson(res, 200, {
+        sendJson(res, outcome.code === -32600 ? 400 : 200, {
           jsonrpc: '2.0',
           id,
           error: { code: outcome.code, message: outcome.message },
@@ -344,7 +385,7 @@ export function createHttpServer(options: HttpOptions): Server {
        * 放在「文件分享 / 目录分享」分叉之前——两种形态的下载语义完全一样
        * （把当前这篇的原文给出去），分叉里各写一遍会漂。
        */
-      if (url.includes('download=1')) {
+      if (query?.get('download') === '1') {
         await serveDownload(options, share, sharePath.rel.join('/'), res)
         return
       }
@@ -360,7 +401,7 @@ export function createHttpServer(options: HttpOptions): Server {
           send(res, 404, 'text/plain; charset=utf-8', '文件不存在或不可读')
           return
         }
-        send(res, 200, 'text/html; charset=utf-8', rendered.html)
+        sendShareHtml(res, rendered.html)
         return
       }
 
@@ -370,18 +411,18 @@ export function createHttpServer(options: HttpOptions): Server {
           send(res, 404, 'text/plain; charset=utf-8', '目录为空或不可读')
           return
         }
-        send(res, 200, 'text/html; charset=utf-8', index)
+        sendShareHtml(res, index)
         return
       }
 
       const rel = sharePath.rel.join('/')
       const ext = extname(rel).toLowerCase()
 
-      // Markdown 文档：服务端渲染成完整页面；链接可直接省略 .md 扩展名
-      if (ext === '.md' || ext === '') {
+      // Markdown 文档：服务端渲染成完整页面；链接可直接省略 .md / .markdown 扩展名
+      if (ext === '.md' || ext === '.markdown' || ext === '') {
         const rendered = await options.renderShareDoc(share, rel, options.shareTheme())
         if (rendered !== null) {
-          send(res, 200, 'text/html; charset=utf-8', rendered.html)
+          sendShareHtml(res, rendered.html)
           return
         }
         // 目标不存在 / 目录没有落地页：是「没有这个文档」，不是「不允许访问」
@@ -389,7 +430,7 @@ export function createHttpServer(options: HttpOptions): Server {
         return
       }
 
-      // 其它类型：只放行图片/PDF/纯文本，且必须在分享目录内
+      // 其它类型：只放行图片/PDF/纯文本，且必须在分享目录内；静态资源加沙箱 CSP 防 SVG 同源脚本执行
       const type = ASSET_TYPES[ext]
       if (!type) {
         send(res, 403, 'text/plain; charset=utf-8', '不允许访问该类型文件')
@@ -400,7 +441,7 @@ export function createHttpServer(options: HttpOptions): Server {
         send(res, 404, 'text/plain; charset=utf-8', '文件不存在')
         return
       }
-      send(res, 200, type, asset.body)
+      send(res, 200, type, asset.body, { 'Content-Security-Policy': STATIC_ASSET_CSP })
       return
     }
 

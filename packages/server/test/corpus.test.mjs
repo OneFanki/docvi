@@ -256,3 +256,67 @@ test('resolveWrite：空范围与非法路径都给可读说明，不抛错', ()
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('search 与 readDoc：支持 .markdown、响应工作区变更与文件更新', () => {
+  const { root, desktop, scopes } = fixture()
+  try {
+    writeFileSync(join(desktop, 'notes.markdown'), '# 笔记\n\n特殊关键词alpha\n', 'utf8')
+    let active = [scopes[0]]
+    const corpus = createCorpus(() => active)
+
+    // .markdown 参与检索且可读取
+    assert.deepEqual(
+      corpus.search('特殊关键词alpha', 10).map(h => h.path),
+      ['notes.markdown'],
+    )
+    const doc = corpus.readDoc('notes.markdown')
+    assert.equal(typeof doc, 'object')
+    assert.equal(doc.title, '笔记')
+
+    // 切换工作区范围立即失效文件列表缓存（无需等 3s TTL）
+    active = scopes
+    const afterSwitch = corpus.search('另一份部署说明', 10)
+    assert.deepEqual(
+      afterSwitch.map(h => h.path),
+      ['handbook/guides/deploy.md'],
+    )
+
+    // 修改文件内容（size 变化）后缓存自动刷新
+    writeFileSync(join(desktop, 'notes.markdown'), '# 笔记\n\n全新关键词beta内容更长\n', 'utf8')
+    assert.deepEqual(corpus.search('特殊关键词alpha', 10), [])
+    assert.deepEqual(
+      corpus.search('全新关键词beta', 10).map(h => h.path),
+      ['notes.markdown'],
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('readDoc 安全边界：拒绝排除目录、点开头文件与非 Markdown 扩展名', () => {
+  const { root, desktop, scopes } = fixture()
+  try {
+    writeFileSync(join(desktop, '.env'), 'SECRET=1\n', 'utf8')
+    writeFileSync(join(desktop, 'config.json'), '{"k":1}\n', 'utf8')
+    mkdirSync(join(desktop, '.git'), { recursive: true })
+    writeFileSync(join(desktop, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8')
+
+    const corpus = createCorpus(() => scopes)
+    for (const target of [
+      '.env',
+      'config.json',
+      '.git/HEAD',
+      'node_modules/junk/readme.md',
+      'assets/pic.md',
+      join(desktop, '.env'),
+      join(desktop, 'config.json'),
+      join(desktop, 'node_modules', 'junk', 'readme.md'),
+    ]) {
+      const result = corpus.readDoc(target)
+      assert.equal(typeof result, 'string', `应拒绝读取：${target}`)
+      assert.match(result, /不允许读取/, `应给出拒绝原因：${target}`)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

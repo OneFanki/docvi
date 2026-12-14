@@ -43,8 +43,8 @@ docvi 是一个**通用 Markdown 阅读器与编辑器**：把任意 Markdown �
 - **插件包零宿主依赖**：只允许 `vue` 作为 peerDependency；禁止访问 `window` 上的宿主全局、禁止 import 壳内部模块。
 - **分享页是服务端自渲染的独立 HTML，必须带 CSP**：正文来自用户 Markdown（`html: true`），
   作者写下的 `<script>` / `onerror=` / `javascript:` 默认都会执行，而分享页在**读者的普通浏览器**
-  里打开、不享受渲染进程那套策略。策略固定为 `script-src 'self'`（只放行同源 runtime.js）
-  - `object-src 'none'` + `base-uri 'none'`；`style-src` 保留 `unsafe-inline`（主题令牌是内联下发）。
+  里打开、不享受渲染进程那套策略。策略固定为 `script-src 'self' 'wasm-unsafe-eval'`（只放行同源 runtime.js 与 Shiki WASM 高亮，严禁 `'unsafe-inline'` 与 `'unsafe-eval'`）
+  - `object-src 'none'` + `base-uri 'none'`；`style-src` 保留 `unsafe-inline`（主题令牌是内联下发）；静态资产（尤其 `.svg`）额外下发 `default-src 'none'; sandbox` 响应头。
 - **复用 CodeMirror `EditorState` 必须同时重配扩展**：state 里装的是**旧配置**，
   回调型扩展（斜杠/选区上报、表格与图片入口、onChange）全是旧组件实例的闭包，
   切视图后它们写进已销毁实例的 ref，界面毫无反应且日志零报错。

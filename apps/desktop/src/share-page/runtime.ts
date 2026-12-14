@@ -29,11 +29,17 @@ declare global {
   }
 }
 
-/** 按需注入一个脚本；同一页面同一文件只会注入一次 */
+function normalizePrefix(prefix: string): string {
+  const trimmed = prefix.trim() || '/share-assets/'
+  return trimmed.endsWith('/') ? trimmed : `${trimmed}/`
+}
+
+/** 按需注入一个脚本；同一页面同一文件只会注入一次，失败时清理缓存以便重试 */
 const loaded = new Map<string, Promise<void>>()
 function loadScript(prefix: string, name: string): Promise<void> {
   const cached = loaded.get(name)
   if (cached) return cached
+  const base = normalizePrefix(prefix)
   const promise = new Promise<void>((resolve, reject) => {
     const script = document.createElement('script')
     /*
@@ -41,10 +47,14 @@ function loadScript(prefix: string, name: string): Promise<void> {
      * `Invalid base URL`——URL 构造器的 base 参数必须是绝对 URL，而页面里
      * 记录的前缀是站内路径。踩过一次，表现是图表全部退回源码、只有一条 console。
      */
-    script.src = new URL(name, `${location.origin}${prefix}`).href
+    script.src = new URL(name, `${location.origin}${base}`).href
     script.async = true
     script.onload = () => resolve()
-    script.onerror = () => reject(new Error(`${name} 加载失败`))
+    script.onerror = () => {
+      script.remove()
+      loaded.delete(name)
+      reject(new Error(`${name} 加载失败`))
+    }
     document.head.appendChild(script)
   })
   loaded.set(name, promise)
@@ -71,7 +81,7 @@ async function renderMermaid(host: HTMLElement, prefix: string): Promise<void> {
 
   mermaid.initialize({
     startOnLoad: false,
-    securityLevel: 'loose',
+    securityLevel: 'strict',
     fontFamily: 'var(--dv-font-sans), sans-serif',
     theme: 'base',
     themeVariables: vars,
@@ -79,8 +89,9 @@ async function renderMermaid(host: HTMLElement, prefix: string): Promise<void> {
 
   for (const pre of blocks) {
     const code = pre.textContent ?? ''
+    const id = `share-mermaid-${(seq += 1)}`
     try {
-      const { svg } = await mermaid.render(`share-mermaid-${(seq += 1)}`, code)
+      const { svg } = await mermaid.render(id, code)
       const holder = document.createElement('div')
       holder.className = 'at-mermaid'
       holder.innerHTML = svg
@@ -89,11 +100,40 @@ async function renderMermaid(host: HTMLElement, prefix: string): Promise<void> {
       // 解析不了结构的图类型返回 noop，保持 mermaid 原样（与阅读态同口径）
       if (el) enhanceMermaidSvg(el)
     } catch (error) {
+      // mermaid 渲染失败时会在 body 留下 `#d<id>` 临时错误容器，需显式清理
+      document.getElementById(`d${id}`)?.remove()
       console.warn('[share] mermaid 渲染失败（保留原文）:', error)
     }
   }
   // 图渲染完才有可放大的对象：全屏按钮在整批图都挂好之后统一注入
   bindMermaidExpand(host)
+}
+
+/** 写入剪贴板：优先 Clipboard API，局域网 HTTP 非安全上下文回退 textarea + execCommand */
+async function copyText(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // 局域网 HTTP 环境下 Clipboard API 不可用或被拒，走回退
+    }
+  }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.top = '-9999px'
+  area.style.opacity = '0'
+  document.body.appendChild(area)
+  area.select()
+  try {
+    return document.execCommand('copy')
+  } catch {
+    return false
+  } finally {
+    area.remove()
+  }
 }
 
 /** 代码块复制：DOM 约定与阅读态一致（`.at-copy` 按钮 + `[class*="language-"]` 容器） */
@@ -104,10 +144,15 @@ function bindCopy(host: HTMLElement): void {
     if (!button) return
     const wrapper = button.closest<HTMLElement>('[class*="language-"]')
     const code = wrapper?.querySelector('pre code')?.textContent ?? ''
-    void navigator.clipboard.writeText(code).then(() => {
-      button.dataset.copied = '1'
-      window.setTimeout(() => delete button.dataset.copied, 1400)
-    })
+    void copyText(code)
+      .then(ok => {
+        if (!ok) return
+        button.dataset.copied = '1'
+        window.setTimeout(() => delete button.dataset.copied, 1400)
+      })
+      .catch(error => {
+        console.warn('[share] 复制失败', error)
+      })
   })
 }
 
@@ -123,9 +168,13 @@ function boot(): void {
 
   /*
    * 两项增强互不阻塞：一项失败只影响自己那一块，另一项照常继续。
-   * 判据按 DOM 决定要不要下载对应脚本——没有代码块就不下 Shiki。
+   * 判据按 DOM 决定要不要下载对应脚本——纯文本块与 ASCII 图不需要 Shiki。
    */
-  if (article.querySelector('div[class*="language-"] pre > code')) {
+  if (
+    article.querySelector(
+      'div[class*="language-"]:not(.language-text):not([data-ascii]) pre > code',
+    )
+  ) {
     void loadScript(prefix, 'share-highlight.js').catch(error => {
       console.warn('[share] 代码高亮不可用', error)
     })

@@ -11,9 +11,14 @@
  * 审计：`audit(type, payload)` 由宿主注入（容器写 audit.log，桌面可空实现）。
  */
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, join, resolve, sep } from 'node:path'
 import { parse as yamlParse } from 'yaml'
+
+import { atomicWriteText } from './fs-atomic.mjs'
+
+const INDEX_TTL_MS = 5000
+const MAX_INDEX_CACHE = 64
 
 /** 分享 id：16 位 hex（不可枚举；随机 64bit） */
 export const SHARE_ID_RE = /^[a-f0-9]{16}$/
@@ -43,6 +48,7 @@ export function createSharesService({ dataDir, shareRoots = [], audit = () => {}
   const legacyFile = join(dataDir, 'shares.yaml')
   const roots = shareRoots.map(root => resolve(root))
   const restrict = roots.length > 0
+  const indexCache = new Map()
 
   function load() {
     if (existsSync(file)) {
@@ -73,8 +79,7 @@ export function createSharesService({ dataDir, shareRoots = [], audit = () => {}
   }
 
   function save(data) {
-    mkdirSync(dataDir, { recursive: true })
-    writeFileSync(file, `${JSON.stringify({ ...data, shares: data.shares }, null, 2)}\n`, 'utf8')
+    atomicWriteText(file, `${JSON.stringify({ ...data, shares: data.shares }, null, 2)}\n`)
   }
 
   /**
@@ -106,14 +111,22 @@ export function createSharesService({ dataDir, shareRoots = [], audit = () => {}
     })
   }
 
-  /** 列表（附运行时状态：目标是否仍存在——链接失效的判据） */
+  /** 列表（附运行时状态：目标是否仍存在——链接失效的判据；直接 stat 防 TOCTOU） */
   function list() {
     return load().shares.map(entry => {
-      const exists = existsSync(entry.path)
-      return {
-        ...entry,
-        exists,
-        isDir: exists ? statSync(entry.path).isDirectory() : null,
+      try {
+        const stat = statSync(entry.path)
+        return {
+          ...entry,
+          exists: true,
+          isDir: stat.isDirectory(),
+        }
+      } catch {
+        return {
+          ...entry,
+          exists: false,
+          isDir: null,
+        }
       }
     })
   }
@@ -129,8 +142,12 @@ export function createSharesService({ dataDir, shareRoots = [], audit = () => {}
         `路径必须在共享根内（${roots.join('、')}）——本机路径请先挂载进容器再分享`,
       )
     }
-    if (!existsSync(abs)) throw new ShareError('TARGET_MISSING', `路径不存在：${abs}`, 404)
-    const stat = statSync(abs)
+    let stat
+    try {
+      stat = statSync(abs)
+    } catch {
+      throw new ShareError('TARGET_MISSING', `路径不存在：${abs}`, 404)
+    }
     const kind = stat.isDirectory() ? 'dir' : 'file'
     const entry = {
       id: randomBytes(8).toString('hex'),
@@ -153,6 +170,7 @@ export function createSharesService({ dataDir, shareRoots = [], audit = () => {}
     if (!entry) throw new ShareError('NOT_FOUND', `分享不存在：${id}`, 404)
     entry.enabled = Boolean(enabled)
     save(data)
+    if (!entry.enabled) indexCache.delete(id)
     audit('share.toggle', { id, enabled: entry.enabled })
     return entry
   }
@@ -163,6 +181,7 @@ export function createSharesService({ dataDir, shareRoots = [], audit = () => {}
     data.shares = data.shares.filter(s => s.id !== id)
     if (data.shares.length === before) throw new ShareError('NOT_FOUND', `分享不存在：${id}`, 404)
     save(data)
+    indexCache.delete(id)
     audit('share.remove', { id })
     return { ok: true }
   }
@@ -173,26 +192,42 @@ export function createSharesService({ dataDir, shareRoots = [], audit = () => {}
     const entry = load().shares.find(s => s.id === id)
     if (!entry) return { error: 'not-found' }
     if (!entry.enabled) return { error: 'disabled', entry }
-    if (!existsSync(entry.path)) return { error: 'missing', entry }
-    return { entry, stat: statSync(entry.path) }
+    let stat
+    try {
+      stat = statSync(entry.path)
+    } catch {
+      return { error: 'missing', entry }
+    }
+    return { entry, stat }
   }
 
   /**
-   * 目录分享的树 + 搜索索引（5 秒 TTL 缓存）。
+   * 目录分享的树 + 搜索索引（5 秒 TTL 缓存，带过期清理与上限）。
    * 扫描实现由宿主注入（桌面用主进程的内容模型），这里只负责缓存。
    */
-  const indexCache = new Map()
   async function buildIndex(entry, buildDocsIndex) {
+    const now = Date.now()
+    for (const [key, item] of indexCache) {
+      if (now - item.at >= INDEX_TTL_MS) indexCache.delete(key)
+    }
     const cached = indexCache.get(entry.id)
-    if (cached && Date.now() - cached.at < 5000) return cached.built
+    if (cached) return cached.built
     const built = await buildDocsIndex(entry.path, { autoscan: true })
+    if (indexCache.size >= MAX_INDEX_CACHE) {
+      const oldest = indexCache.keys().next().value
+      if (oldest !== undefined) indexCache.delete(oldest)
+    }
     indexCache.set(entry.id, { at: Date.now(), built })
     return built
   }
 
   /** 内容指纹（诊断用：路径 + mtime） */
   function fingerprint(path) {
-    return `${resolve(path)}:${statSync(path).mtimeMs}`
+    try {
+      return `${resolve(path)}:${statSync(path).mtimeMs}`
+    } catch {
+      return `${resolve(path)}:missing`
+    }
   }
 
   return {

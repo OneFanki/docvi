@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { basename, join, resolve, sep } from 'node:path'
+import { basename, join, relative, resolve, sep } from 'node:path'
 
 import type { ShareTheme } from '@docvi/shared'
 import { DEFAULT_SHARE_THEME, sanitizeThemeTokens } from '@docvi/shared'
@@ -22,14 +22,53 @@ import { renderMarkdown } from '@docvi/renderer-core/markdown'
  */
 
 const EXCLUDED_DIRS = new Set(['node_modules', '.git', 'dist', '.obsidian', '.vitepress'])
-const INDEX_BASENAMES = ['index.md', '索引.md', 'README.md']
+const INDEX_BASENAMES = [
+  'index.md',
+  'index.markdown',
+  '索引.md',
+  '索引.markdown',
+  'README.md',
+  'README.markdown',
+]
 const MAX_DOC_BYTES = 4 * 1024 * 1024
+const NAV_TTL_MS = 4000
+const MAX_NAV_CACHE = 64
 
 /** 分享页外部运行时（mermaid 与图表增强）的固定前缀，见 http.ts */
 export const SHARE_ASSET_PREFIX = '/share-assets/'
 
+/**
+ * 分享页 CSP（HTML meta 与 HTTP 响应头共用同一份策略）。
+ *
+ *  - `script-src 'self' 'wasm-unsafe-eval'`：只允许同源 runtime 与 Shiki Oniguruma WASM，
+ *    严格禁止 `'unsafe-inline'` 与 `'unsafe-eval'`；
+ *  - `style-src 'self' 'unsafe-inline'`：主题令牌与正文样式都是内联 <style>；
+ *  - `object-src 'none'` / `base-uri 'none'` / `form-action 'none'`：封死插件、base 劫持与表单外发。
+ */
+export const SHARE_PAGE_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "frame-src 'self' data: blob:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+].join('; ')
+
 function excluded(name: string): boolean {
   return name.startsWith('.') || EXCLUDED_DIRS.has(name)
+}
+
+function isMarkdownName(name: string): boolean {
+  const lower = name.toLowerCase()
+  return lower.endsWith('.md') || lower.endsWith('.markdown')
+}
+
+function pathKey(value: string): string {
+  return process.platform === 'win32' ? value.toLowerCase() : value
 }
 
 function escapeHtml(value: string): string {
@@ -38,17 +77,18 @@ function escapeHtml(value: string): string {
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
 }
 
 /** 标题：首个 H1，回退文件名 */
 function titleOf(text: string, relPath: string): string {
   const h1 = /^#\s+(.+)$/m.exec(text)?.[1]?.trim()
   if (h1) return h1
-  return (relPath.split('/').pop() ?? relPath).replace(/\.md$/i, '')
+  return (relPath.split('/').pop() ?? relPath).replace(/\.(?:md|markdown)$/i, '')
 }
 
 /**
- * 把分享根与相对路径解析成真实文件，并确认仍在分享根内。
+ * 把分享根与相对路径解析成真实文件，并确认仍在分享根内且不经过任何排除段。
  * 目录分享才有根；文件分享直接返回该文件。
  */
 function resolveTarget(share: ShareTarget, relPath: string): string | null {
@@ -59,10 +99,18 @@ function resolveTarget(share: ShareTarget, relPath: string): string | null {
     }
     const rootReal = realpathSync(share.path)
     const segments = relPath ? relPath.split('/').filter(Boolean) : []
-    if (segments.some(seg => seg === '..' || seg === '.' || seg.includes('\\'))) return null
+    if (segments.some(seg => seg === '..' || seg === '.' || seg.includes('\\') || excluded(seg))) {
+      return null
+    }
     const real = realpathSync(resolve(rootReal, ...segments))
-    const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`
-    if (real !== rootReal && !real.startsWith(prefix)) return null
+    const rootKey = pathKey(rootReal)
+    const realKey = pathKey(real)
+    const prefix = rootKey.endsWith(sep) ? rootKey : `${rootKey}${sep}`
+    if (realKey !== rootKey && !realKey.startsWith(prefix)) return null
+    if (realKey !== rootKey) {
+      const relReal = relative(rootReal, real).replaceAll('\\', '/')
+      if (relReal.split('/').some(seg => seg && excluded(seg))) return null
+    }
     return real
   } catch {
     return null
@@ -94,8 +142,8 @@ function scanNav(root: string, relDir: string, depth: number): NavNode[] {
     if (entry.isDirectory()) {
       const children = scanNav(root, rel, depth + 1)
       if (children.length) dirs.push({ name: entry.name, rel, kind: 'dir', children })
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
-      docs.push({ name: entry.name.replace(/\.md$/i, ''), rel, kind: 'doc' })
+    } else if (entry.isFile() && isMarkdownName(entry.name)) {
+      docs.push({ name: entry.name.replace(/\.(?:md|markdown)$/i, ''), rel, kind: 'doc' })
     }
   }
   const natural = (a: NavNode, b: NavNode): number =>
@@ -276,36 +324,13 @@ function page(
 ): string {
   const tokens = themeTokensCss(options.theme)
   /*
-   * CSP 是分享页唯一的安全边界。
-   *
-   * 页面正文是用户 Markdown 经 `html: true` 渲染出来的，作者可能（有意或从别处
-   * 抄来）写了 `<script>` / `onerror=` / `javascript:` 链接。分享页在**读者的
-   * 普通浏览器**里打开，不享受 Electron 渲染进程那套 CSP，也不该让一篇文档
-   * 在同域下拿到脚本执行权（那等于拿到 `/share-assets/` 与所有分享路径的读写面）。
-   *
-   * 所以这里显式：
-   *  - `script-src 'self'`：只允许同源的 runtime.js，内联脚本与事件属性一律拒绝；
-   *  - `style-src 'unsafe-inline'`：主题令牌与正文样式都是内联 <style>，这个必须留；
-   *  - `frame-src 'self' data: blob:`：内嵌图解仍要能跑（iframe sandbox 归作者声明）；
-   *  - `object-src 'none'` / `base-uri 'none'`：插件与 <base> 劫持都关掉。
+   * CSP 是分享页唯一的安全边界（与 HTTP 响应头共用 SHARE_PAGE_CSP）。
    */
-  const csp = [
-    "default-src 'self'",
-    "script-src 'self'",
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob:",
-    "font-src 'self' data:",
-    "frame-src 'self' data: blob:",
-    "connect-src 'self'",
-    "object-src 'none'",
-    "base-uri 'none'",
-    "form-action 'none'",
-  ].join('; ')
   return `<!doctype html>
 <html lang="zh-CN" ${themeAttrs(options.theme)} data-assets="${SHARE_ASSET_PREFIX}">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="${csp}">
+<meta http-equiv="Content-Security-Policy" content="${SHARE_PAGE_CSP}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(options.title)}</title>
 <style>${baseCss}</style>
@@ -343,7 +368,7 @@ function navItems(nodes: NavNode[], shareId: string, activeRel: string, depth = 
   const lines: string[] = []
   for (const node of nodes) {
     if (node.kind === 'doc') {
-      const href = `/s/${shareId}/${encodeURI(node.rel)}`
+      const href = shareHref(shareId, node.rel)
       const active = node.rel === activeRel ? ' class="is-active"' : ''
       lines.push(
         `<a href="${href}"${active} style="padding-left:${8 + depth * 10}px">${escapeHtml(node.name)}</a>`,
@@ -405,17 +430,44 @@ export interface ShareRenderer {
  *   而失败（见 share-css.ts）。
  */
 export function createShareRenderer(baseCss = ''): ShareRenderer {
+  const navCache = new Map<string, { at: number; nodes: NavNode[] }>()
+
+  const cachedNav = (rootReal: string): NavNode[] => {
+    const now = Date.now()
+    const hit = navCache.get(rootReal)
+    if (hit && now - hit.at < NAV_TTL_MS) {
+      navCache.delete(rootReal)
+      navCache.set(rootReal, hit)
+      return hit.nodes
+    }
+    const nodes = scanNav(rootReal, '', 0)
+    if (navCache.has(rootReal)) navCache.delete(rootReal)
+    else if (navCache.size >= MAX_NAV_CACHE) {
+      const oldest = navCache.keys().next().value
+      if (oldest !== undefined) navCache.delete(oldest)
+    }
+    navCache.set(rootReal, { at: now, nodes })
+    return nodes
+  }
+
   /**
-   * 路径归一：目录分享的 relPath 可以是目录（找落地页）或 .md（可省略扩展名）。
+   * 路径归一：目录分享的 relPath 可以是目录（找落地页）或 .md/.markdown（可省略扩展名）。
    * 只做路径计算，不读文件内容。
    */
   const resolveDocRel = (share: ShareTarget, relPath: string): string | null => {
     if (share.kind === 'file') return ''
     let rel = relPath
-    if (!rel || !rel.toLowerCase().endsWith('.md')) {
+    const segments = rel ? rel.split('/').filter(Boolean) : []
+    if (segments.some(seg => seg === '..' || seg === '.' || seg.includes('\\') || excluded(seg))) {
+      return null
+    }
+    if (!rel || !isMarkdownName(rel)) {
       const target = resolveTarget(share, rel)
       if (!target) {
-        // 目录不存在：链接可能省略了 .md 扩展名（导航里就是这么生成的）
+        if (!rel) return null
+        // 目录不存在：链接可能省略了 .md / .markdown 扩展名（导航里就是这么生成的）
+        if (resolveTarget(share, `${rel}.md`)) return `${rel}.md`
+        if (resolveTarget(share, `${rel}.markdown`)) return `${rel}.markdown`
         return `${rel}.md`
       }
       let stat
@@ -435,7 +487,9 @@ export function createShareRenderer(baseCss = ''): ShareRenderer {
         if (!landing) return null
         rel = rel ? `${rel}/${landing}` : landing
       } else {
-        rel = `${rel}.md`
+        if (resolveTarget(share, `${rel}.md`)) rel = `${rel}.md`
+        else if (resolveTarget(share, `${rel}.markdown`)) rel = `${rel}.markdown`
+        else rel = `${rel}.md`
       }
     }
     return rel
@@ -445,6 +499,7 @@ export function createShareRenderer(baseCss = ''): ShareRenderer {
     share: ShareTarget,
     relPath: string,
     theme: ShareTheme,
+    preScannedNodes?: NavNode[],
   ): Promise<{ html: string; rel: string } | null> => {
     const rel = resolveDocRel(share, relPath)
     if (rel === null) return null
@@ -473,7 +528,7 @@ export function createShareRenderer(baseCss = ''): ShareRenderer {
     // 目录分享带导航；文件分享是一页，没有导航
     let nav: string | undefined
     if (share.kind === 'dir') {
-      const nodes = scanNav(realpathSync(share.path), '', 0)
+      const nodes = preScannedNodes ?? cachedNav(realpathSync(share.path))
       nav = `<nav class="share-nav">${navItems(nodes, share.id, rel)}</nav>`
     }
 
@@ -507,7 +562,7 @@ export function createShareRenderer(baseCss = ''): ShareRenderer {
       }
     },
 
-    renderShareDoc: renderDoc,
+    renderShareDoc: (share, relPath, theme) => renderDoc(share, relPath, theme),
 
     resolveDocRel,
 
@@ -519,7 +574,7 @@ export function createShareRenderer(baseCss = ''): ShareRenderer {
       } catch {
         return null
       }
-      const nodes = scanNav(rootReal, '', 0)
+      const nodes = cachedNav(rootReal)
       if (!nodes.length) return null
 
       // 有落地页就直接呈现它（读者点分享链接第一眼看到内容，不是目录清单）
@@ -531,7 +586,7 @@ export function createShareRenderer(baseCss = ''): ShareRenderer {
       }
       const landing = INDEX_BASENAMES.find(name => names.includes(name))
       if (landing) {
-        const rendered = await renderDoc(share, landing, theme)
+        const rendered = await renderDoc(share, landing, theme, nodes)
         return rendered?.html ?? null
       }
 

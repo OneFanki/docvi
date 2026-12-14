@@ -152,3 +152,23 @@ test('非法 id 形态不进磁盘查询', () => {
   assert.deepEqual(shares.resolveShare('../etc/passwd'), { error: 'not-found' })
   assert.equal(existsSync(join(shares.shareRoots[0] ?? '', 'x')), false)
 })
+
+test('索引缓存：删除或停用分享后立即淘汰缓存', async () => {
+  const workspace = tempDir('ws')
+  const sub = join(workspace, 'docs')
+  mkdirSync(sub)
+  const { shares } = service()
+  const entry = shares.create({ path: sub })
+
+  let builds = 0
+  const build = async () => ({ count: ++builds })
+
+  assert.equal((await shares.buildIndex(entry, build)).count, 1)
+  assert.equal((await shares.buildIndex(entry, build)).count, 1, 'TTL 内应命中缓存')
+
+  shares.toggle(entry.id, false)
+  assert.equal((await shares.buildIndex(entry, build)).count, 2, '停用后应淘汰缓存')
+
+  shares.remove(entry.id)
+  assert.equal((await shares.buildIndex(entry, build)).count, 3, '删除后应淘汰缓存')
+})

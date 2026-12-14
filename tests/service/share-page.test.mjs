@@ -18,7 +18,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
-import { createShareRenderer } from '../../apps/desktop/src/service/share.ts'
+import { createHttpServer } from '../../apps/desktop/src/service/http.ts'
+import { createShareRenderer, SHARE_PAGE_CSP } from '../../apps/desktop/src/service/share.ts'
 
 const dirs = []
 function tempDir(tag) {
@@ -322,4 +323,162 @@ test('正文里的 <script> 不会被当作可执行内容（转义或留在不�
   const meta = /<meta http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(out.html)
   assert.ok(meta, '没有 CSP 时这类正文就是可执行的')
   assert.match(meta[1], /script-src 'self'/)
+  assert.match(meta[1], /'wasm-unsafe-eval'/, '需放行 Shiki Oniguruma WASM')
+})
+
+test('目录分享安全边界：拒绝点开头文件与排除目录（.git / .env / .vscode / node_modules）', async () => {
+  const root = tempDir('excluded')
+  writeFile(root, 'index.md', '# 首页')
+  writeFile(root, '.env', 'API_KEY=secret')
+  writeFile(root, '.git/config', '[core]')
+  writeFile(root, '.vscode/settings.json', '{}')
+  writeFile(root, 'node_modules/pkg/readme.md', '# pkg')
+  const renderer = createShareRenderer()
+  const share = shareOf(root, 'dir')
+
+  for (const rel of [
+    '.env',
+    '.git/config',
+    '.vscode/settings.json',
+    'node_modules/pkg/readme.md',
+  ]) {
+    assert.equal(await renderer.readShareFile(share, rel), 'not-found', `静态读取应拦截：${rel}`)
+    assert.equal(renderer.resolveDocRel(share, rel), null, `路径归一应拦截：${rel}`)
+  }
+  assert.equal(
+    await renderer.renderShareDoc(share, 'node_modules/pkg/readme.md', {
+      theme: 'graphite',
+      appearance: 'dark',
+      tokens: {},
+    }),
+    null,
+  )
+})
+
+test('支持 .markdown、特殊字符导航编码、单引号转义及缺失目录返回 null', async () => {
+  const root = tempDir('markdown-and-escape')
+  writeFile(root, 'index.md', "# 标题 `'含单引号'`")
+  writeFile(root, 'c#100%.markdown', '# 特殊名')
+  const renderer = createShareRenderer()
+  const share = shareOf(root, 'dir')
+
+  const out = await renderer.renderShareDoc(share, '', {
+    theme: 'graphite',
+    appearance: 'dark',
+    tokens: {},
+  })
+  assert.ok(out)
+  assert.match(out.html, /<title>标题 &#39;含单引号&#39;<\/title>/, '单引号必须转义为 &#39;')
+  assert.ok(
+    out.html.includes(`href="/s/${share.id}/${encodeURIComponent('c#100%.markdown')}"`),
+    '导航链接应使用 shareHref 逐段编码 #/%',
+  )
+
+  const mdOut = await renderer.renderShareDoc(share, 'c#100%', {
+    theme: 'graphite',
+    appearance: 'dark',
+    tokens: {},
+  })
+  assert.ok(mdOut)
+  assert.equal(mdOut.rel, 'c#100%.markdown')
+
+  // 分享目录不存在时，空相对路径必须返回 null（不能拼成 ".md"）
+  assert.equal(renderer.resolveDocRel(shareOf(join(root, 'missing-dir'), 'dir'), ''), null)
+})
+
+test('HTTP 层：分享页 CSP 响应头、静态 SVG 沙箱头、ETag/304、MCP 空令牌与 null 请求体、download 参数', async () => {
+  const root = tempDir('http')
+  writeFile(root, 'index.md', '# 首页')
+  writeFile(
+    root,
+    'pic.svg',
+    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+  )
+  const renderer = createShareRenderer()
+  const share = shareOf(root, 'dir')
+  const runtimeBody = Buffer.from('console.log(1)\n', 'utf8')
+  const runtimeEtag = '"abc12345"'
+  let currentToken = 'secret-token'
+
+  const server = createHttpServer({
+    get token() {
+      return currentToken
+    },
+    mcp: {
+      serverVersion: '1.0.0',
+      listPlugins: () => [],
+      pluginDocs: () => null,
+    },
+    shares: {
+      list: () => [],
+      find: id => (id === share.id ? share : undefined),
+    },
+    readShareFile: (s, rel) => renderer.readShareFile(s, rel),
+    renderShareDoc: (s, rel, theme) => renderer.renderShareDoc(s, rel, theme),
+    renderShareIndex: (s, theme) => renderer.renderShareIndex(s, theme),
+    shareTheme: () => ({ theme: 'graphite', appearance: 'dark', tokens: {} }),
+    resolveShareDocRel: (s, rel) => renderer.resolveDocRel(s, rel),
+    readRuntimeAsset: name =>
+      name === 'runtime.js' ? { body: runtimeBody, etag: runtimeEtag } : null,
+    log: () => {},
+  })
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const base = `http://127.0.0.1:${port}`
+  try {
+    // 1. HTML 分享页响应带 CSP HTTP 头
+    const htmlRes = await fetch(`${base}/s/${share.id}`)
+    assert.equal(htmlRes.status, 200)
+    assert.equal(htmlRes.headers.get('content-security-policy'), SHARE_PAGE_CSP)
+
+    // 2. 静态 SVG 带沙箱 CSP 头（防同源脚本执行）
+    const svgRes = await fetch(`${base}/s/${share.id}/pic.svg`)
+    assert.equal(svgRes.status, 200)
+    assert.equal(svgRes.headers.get('content-security-policy'), "default-src 'none'; sandbox")
+
+    // 3. 运行时资产带 ETag，If-None-Match 命中回 304
+    const assetRes = await fetch(`${base}/share-assets/runtime.js`)
+    assert.equal(assetRes.status, 200)
+    assert.equal(assetRes.headers.get('etag'), runtimeEtag)
+    const notModified = await fetch(`${base}/share-assets/runtime.js`, {
+      headers: { 'If-None-Match': runtimeEtag },
+    })
+    assert.equal(notModified.status, 304)
+
+    // 4. download=1 用 URLSearchParams 解析（?xdownload=1 不误触发下载）
+    const fakeDl = await fetch(`${base}/s/${share.id}/index.md?xdownload=1`)
+    assert.equal(fakeDl.status, 200)
+    assert.match(fakeDl.headers.get('content-type') ?? '', /text\/html/)
+    const realDl = await fetch(`${base}/s/${share.id}/index.md?download=1`)
+    assert.equal(realDl.status, 200)
+    assert.match(realDl.headers.get('content-disposition') ?? '', /^attachment;/)
+
+    // 5. POST /mcp：JSON null / 原始值安全回 400 + -32600（不抛 TypeError）
+    for (const raw of ['null', '123', '"hi"']) {
+      const mcpRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' },
+        body: raw,
+      })
+      assert.equal(mcpRes.status, 400, `body=${raw} 应回 400`)
+      const json = await mcpRes.json()
+      assert.equal(json.error?.code, -32600)
+      assert.equal(json.id, null)
+    }
+
+    // 6. 空服务端令牌一律拒绝
+    currentToken = ''
+    const emptyTokRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ', 'Content-Type': 'application/json' },
+      body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+    })
+    assert.equal(emptyTokRes.status, 401)
+  } finally {
+    await new Promise(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections?.()
+    })
+  }
 })

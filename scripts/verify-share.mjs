@@ -92,6 +92,11 @@ writeFileSync(
     '  A[甲] --> B[乙]',
     '```',
     '',
+    '```ts',
+    'const greeting: string = "docvi"',
+    'export function hello(name: string): string { return `${greeting}:${name}` }',
+    '```',
+    '',
     '| 列一 | 列二 |',
     '| ---- | ---- |',
     '| a    | b    |',
@@ -184,6 +189,7 @@ try {
     hasCsp: Boolean(document.querySelector('meta[http-equiv="Content-Security-Policy"]')),
     hasTable: Boolean(document.querySelector('.share-article table')),
     mermaidSvgs: document.querySelectorAll('.at-mermaid svg').length,
+    shikiTokens: document.querySelectorAll('.share-article pre.shiki span[style*="--shiki-"]').length,
     bodyText: (document.body.innerText || '').slice(0, 100),
   }))()`)
 
@@ -197,6 +203,7 @@ try {
     if (!state.hasCsp) failures.push('分享页没有 CSP')
     if (!state.hasTable) failures.push('表格没渲染出来')
     if (!state.mermaidSvgs) failures.push('mermaid 没渲染成 SVG（CSP 可能拦了运行时）')
+    if (!state.shikiTokens) failures.push('代码块没经过 Shiki 高亮（CSP 可能拦了 WASM）')
     if (!(state.bodyText || '').includes('分享页验证')) failures.push('正文没出现')
   }
   if (cspLogs.length) failures.push(`CSP 违规 ${cspLogs.length} 条：${cspLogs[0]}`)
@@ -207,7 +214,7 @@ try {
     process.exitCode = 1
   } else {
     console.log(
-      '[verify:share-view] 通过：裸浏览器里 CSP / 表格 / mermaid 都成立，且无 window.docvi',
+      '[verify:share-view] 通过：裸浏览器里 CSP / 表格 / mermaid / Shiki 都成立，且无 window.docvi',
     )
   }
 } finally {

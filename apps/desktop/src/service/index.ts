@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { readFileSync, statSync } from 'node:fs'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import type { Server } from 'node:http'
 
@@ -106,14 +106,21 @@ function configFromEnv(): ServiceConfig {
   }
 }
 
-/** 读插件包内文件（限在包目录内） */
+function pathKey(value: string): string {
+  return process.platform === 'win32' ? value.toLowerCase() : value
+}
+
+/** 读插件包内文件（限在包目录内；realpath 防符号链接逃逸，Windows 大小写不敏感） */
 function readPluginFile(pluginDir: string, relPath: string): string | null {
-  const base = resolve(pluginDir)
-  const target = resolve(base, relPath)
-  const prefix = base.endsWith(sep) ? base : `${base}${sep}`
-  if (target !== base && !target.startsWith(prefix)) return null
   try {
-    return readFileSync(target, 'utf8')
+    const baseReal = realpathSync(resolve(pluginDir))
+    const targetReal = realpathSync(resolve(baseReal, relPath))
+    const baseKey = pathKey(baseReal)
+    const targetKey = pathKey(targetReal)
+    const prefix = baseKey.endsWith(sep) ? baseKey : `${baseKey}${sep}`
+    if (targetKey !== baseKey && !targetKey.startsWith(prefix)) return null
+    if (!statSync(targetReal).isFile()) return null
+    return readFileSync(targetReal, 'utf8')
   } catch {
     return null
   }
@@ -198,13 +205,28 @@ async function main(): Promise<void> {
     emit(port, { type: 'state', state: stateNow() })
   }
 
-  const startServer = async (): Promise<void> => {
+  let serverQueue: Promise<void> = Promise.resolve()
+  const enqueueServerOp = (op: () => Promise<void>): Promise<void> => {
+    const next = serverQueue.then(op, op)
+    serverQueue = next.catch(() => {})
+    return next
+  }
+
+  const closeServer = async (closing: Server): Promise<void> => {
+    await new Promise<void>(resolveClose => {
+      closing.close(() => resolveClose())
+      // 主动断开浏览器 keep-alive 长连接，避免重启或退出时 close() 一直挂起
+      closing.closeAllConnections?.()
+    })
+  }
+
+  const startServerImpl = async (): Promise<void> => {
     const active = config
     if (!active) return
     if (server) {
       const closing = server
       server = null
-      await new Promise<void>(resolveClose => closing.close(() => resolveClose()))
+      await closeServer(closing)
     }
     const bindHost = active.lan ? '0.0.0.0' : '127.0.0.1'
     const current = createHttpServer({
@@ -240,21 +262,23 @@ async function main(): Promise<void> {
     }
   }
 
-  const applyInit = async (next: ServiceConfig): Promise<void> => {
-    config = next
-    workspaces = next.workspaces
-    plugins = next.plugins
-    shareTheme = next.shareTheme ?? DEFAULT_SHARE_THEME
-    shares = createShareStore(join(next.dataDir, 'shares.json'))
-    await startServer()
-  }
+  const applyInit = (next: ServiceConfig): Promise<void> =>
+    enqueueServerOp(async () => {
+      config = next
+      workspaces = next.workspaces
+      plugins = next.plugins
+      shareTheme = next.shareTheme ?? DEFAULT_SHARE_THEME
+      shares = createShareStore(join(next.dataDir, 'shares.json'))
+      await startServerImpl()
+    })
 
   /** 分享目标类型：以磁盘实际状态为准，路径不存在时按扩展名猜 */
   const kindOf = (target: string): 'file' | 'dir' => {
     try {
       return statSync(target).isDirectory() ? 'dir' : 'file'
     } catch {
-      return target.toLowerCase().endsWith('.md') ? 'file' : 'dir'
+      const lower = target.toLowerCase()
+      return lower.endsWith('.md') || lower.endsWith('.markdown') ? 'file' : 'dir'
     }
   }
 
@@ -289,12 +313,13 @@ async function main(): Promise<void> {
     }
   }
 
-  const shutdown = async (): Promise<void> => {
-    const closing = server
-    server = null
-    if (closing) await new Promise<void>(resolveClose => closing.close(() => resolveClose()))
-    process.exit(0)
-  }
+  const shutdown = (): Promise<void> =>
+    enqueueServerOp(async () => {
+      const closing = server
+      server = null
+      if (closing) await closeServer(closing)
+      process.exit(0)
+    })
 
   const handle = (command: ServiceCommand): void => {
     switch (command.type) {
@@ -306,9 +331,11 @@ async function main(): Promise<void> {
         plugins = command.plugins
         return
       case 'set-lan':
-        if (!config) return
-        config = { ...config, lan: command.lan }
-        void startServer()
+        void enqueueServerOp(async () => {
+          if (!config) return
+          config = { ...config, lan: command.lan }
+          await startServerImpl()
+        })
         return
       case 'set-share-theme':
         shareTheme = command.theme

@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -40,16 +41,50 @@ function assetDirs(): string[] {
   ]
 }
 
-export function createRuntimeAssets(): (name: string) => Buffer | null {
+export interface RuntimeAsset {
+  body: Buffer
+  etag: string
+}
+
+interface CachedAsset {
+  full: string
+  mtimeMs: number
+  size: number
+  asset: RuntimeAsset
+}
+
+export function createRuntimeAssets(): (name: string) => RuntimeAsset | null {
   const candidates = assetDirs()
+  const cache = new Map<string, CachedAsset>()
   return name => {
     const file = FILES[name]
     if (!file) return null
+    const cached = cache.get(name)
+    if (cached) {
+      try {
+        const stat = statSync(cached.full)
+        if (stat.mtimeMs === cached.mtimeMs && stat.size === cached.size) {
+          return cached.asset
+        }
+      } catch {
+        cache.delete(name)
+      }
+    }
     for (const dir of candidates) {
       const full = join(dir, file)
-      if (!existsSync(full)) continue
+      let stat
       try {
-        return readFileSync(full)
+        stat = statSync(full)
+        if (!stat.isFile()) continue
+      } catch {
+        continue
+      }
+      try {
+        const body = readFileSync(full)
+        const hash = createHash('sha256').update(body).digest('hex').slice(0, 16)
+        const asset: RuntimeAsset = { body, etag: `"${hash}"` }
+        cache.set(name, { full, mtimeMs: stat.mtimeMs, size: stat.size, asset })
+        return asset
       } catch {
         // 继续试下一个落点
       }
