@@ -115,3 +115,29 @@ test('分屏模式：块级公式带 data-source-line，能参与源行对齐', 
   const html = render('前文\n\n$$\nx^2\n$$\n', { sourceLines: true })
   assert.match(html, /<div class="at-math at-math--block" data-source-line="2">/)
 })
+
+test('行内公式内部转义 \\$ 不会提前闭合公式', () => {
+  const html = render(String.raw`花费 $\text{cost } \$5$ 元。` + '\n')
+  assert.match(html, MATHML)
+  assert.match(html, /<mn>5<\/mn>/)
+  assert.doesNotMatch(html, /5\$ 元/, '不应把 \\$ 当成闭合定界符导致后半截裸露')
+})
+
+test('未闭合的 $ 不跨反引号代码段配对', () => {
+  const html = render('价格 $5 和 `$x` 都不该被当成公式。\n')
+  assert.doesNotMatch(html, MATHML)
+  assert.match(html, /<code>\$x<\/code>/)
+})
+
+test('4 空格缩进的 $$ 属于代码块，不解析为块级公式', () => {
+  const html = render('    $$x^2$$\n')
+  assert.doesNotMatch(html, MATHML)
+  assert.match(html, /<pre><code>\$\$x\^2\$\$/)
+})
+
+test('同行闭合但带尾随文字的 $$a$$ 不会跨行吞并后续块级公式', () => {
+  const html = render('$$a$$ 说明文字\n\n$$\nb^2\n$$\n')
+  assert.match(html, /说明文字/)
+  assert.match(html, /<div class="at-math at-math--block"/)
+  assert.match(html, /<msup>/)
+})

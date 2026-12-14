@@ -46,11 +46,15 @@ export function parseMarkerRef(value: string): string | null {
  * 按分隔符切分就有歧义——所以拿全图已知节点名集合做最长前缀匹配，匹配不上
  * （未适配的图类型）返回 null，调用方按「无联动」处理。
  */
-export function parseMermaidEdgeId(id: string, names: Set<string>): [string, string] | null {
+export function parseMermaidEdgeId(
+  id: string,
+  names: Set<string>,
+  orderedNames?: readonly string[],
+): [string, string] | null {
   const flow = /-L_(.+)_(\d+)$/.exec(id)
   if (flow) {
     const body = flow[1] ?? ''
-    const ordered = [...names].sort((a, b) => b.length - a.length)
+    const ordered = orderedNames ?? [...names].sort((a, b) => b.length - a.length)
     for (const from of ordered) {
       if (!body.startsWith(`${from}_`)) continue
       const to = body.slice(from.length + 1)
@@ -117,9 +121,11 @@ export function buildMermaidRelation(svg: SVGSVGElement): MermaidRelation | null
     ...svg.querySelectorAll<SVGPathElement>('path.flowchart-link, path.relationshipLine'),
   ]
   const labelOfPath = pairEdgeLabels(svg, allPaths)
+  const nodeNames = new Set(nodes.keys())
+  const orderedNames = [...nodeNames].sort((a, b) => b.length - a.length)
   const edges: MermaidRelation['edges'] = []
   for (const path of allPaths) {
-    const endpoints = parseMermaidEdgeId(path.id, new Set(nodes.keys()))
+    const endpoints = parseMermaidEdgeId(path.id, nodeNames, orderedNames)
     if (!endpoints) continue
     edges.push({
       el: path,
@@ -142,13 +148,22 @@ export function enhanceMermaidSvg(svg: SVGSVGElement): () => void {
   const relation = buildMermaidRelation(svg)
   if (!relation) return () => {}
 
-  /** 节点名 → 它的相邻边 */
-  const adjacent = new Map<string, MermaidRelation['edges']>()
+  type MermaidEdge = MermaidRelation['edges'][number]
+  /** 节点名 → 它的相邻边（自环只登记一次，避免重复克隆 marker 产生 --hot--hot） */
+  const adjacent = new Map<string, MermaidEdge[]>()
+  /** 边路径 / 边标签 → 边对象：O(1) 反查，避免每次 pointerover 线性扫边表 */
+  const edgeByElement = new Map<Element, MermaidEdge>()
   for (const edge of relation.edges) {
-    for (const name of [edge.from, edge.to]) {
-      const list = adjacent.get(name) ?? []
-      list.push(edge)
-      adjacent.set(name, list)
+    edgeByElement.set(edge.el, edge)
+    if (edge.label) edgeByElement.set(edge.label, edge)
+
+    const fromList = adjacent.get(edge.from) ?? []
+    fromList.push(edge)
+    adjacent.set(edge.from, fromList)
+    if (edge.to !== edge.from) {
+      const toList = adjacent.get(edge.to) ?? []
+      toList.push(edge)
+      adjacent.set(edge.to, toList)
     }
   }
 
@@ -362,7 +377,7 @@ export function enhanceMermaidSvg(svg: SVGSVGElement): () => void {
     const attribute = `marker-${position}`
     const value = path.getAttribute(attribute)
     const markerId = value ? parseMarkerRef(value) : null
-    if (!value || !markerId) return
+    if (!value || !markerId || markerId.endsWith('--hot')) return
 
     let hotId = hotMarkerIds.get(markerId)
     if (!hotId) {
@@ -405,7 +420,9 @@ export function enhanceMermaidSvg(svg: SVGSVGElement): () => void {
     markerBackup.clear()
   }
 
+  let activeKey: string | MermaidEdge | null = null
   const clear = (): void => {
+    activeKey = null
     svg.classList.remove('is-focus')
     restoreLabels()
     restoreMarkers()
@@ -414,6 +431,7 @@ export function enhanceMermaidSvg(svg: SVGSVGElement): () => void {
   }
   const focusNode = (name: string): void => {
     clear()
+    activeKey = name
     svg.classList.add('is-focus')
     const node = relation.nodes.get(name)
     if (node) mark(node, true)
@@ -433,8 +451,9 @@ export function enhanceMermaidSvg(svg: SVGSVGElement): () => void {
       // 取不到几何（未布局/异常形态）就保持原位，宁可挤一点也不报错
     }
   }
-  const focusEdge = (edge: MermaidRelation['edges'][number]): void => {
+  const focusEdge = (edge: MermaidEdge): void => {
     clear()
+    activeKey = edge
     svg.classList.add('is-focus')
     mark(edge.el, true)
     cloneMarkerFor(edge.el, 'start')
@@ -453,14 +472,16 @@ export function enhanceMermaidSvg(svg: SVGSVGElement): () => void {
     if (node) {
       const name = parseMermaidNodeId(node.id)
       if (name && relation.nodes.has(name)) {
+        if (activeKey === name) return
         focusNode(name)
         return
       }
     }
     const path = target.closest('path.flowchart-link, path.relationshipLine')
     if (path) {
-      const edge = relation.edges.find(item => item.el === path)
+      const edge = edgeByElement.get(path)
       if (edge) {
+        if (activeKey === edge) return
         focusEdge(edge)
         return
       }
@@ -468,8 +489,9 @@ export function enhanceMermaidSvg(svg: SVGSVGElement): () => void {
     // 边的文字标签：反查它所属的边，整条联动（文字挪到空白处不该丢掉高亮）
     const label = target.closest('g.edgeLabel')
     if (label) {
-      const edge = relation.edges.find(item => item.label === label)
+      const edge = edgeByElement.get(label)
       if (edge) {
+        if (activeKey === edge) return
         focusEdge(edge)
         return
       }
@@ -477,6 +499,7 @@ export function enhanceMermaidSvg(svg: SVGSVGElement): () => void {
     // 既不在节点也不在边（空白 / 边标签 / cluster 底图）：立即清除——
     // pointerleave 只在离开整个 SVG 时触发，从节点挪到空白区必须在这里清，
     // 否则上一处的高亮一直挂着，看起来像「hover 范围非常大」
+    if (activeKey === null) return
     clear()
   }
   svg.addEventListener('pointerover', onOver)

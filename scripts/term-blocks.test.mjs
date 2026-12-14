@@ -82,3 +82,70 @@ test('术语块：默认开启（无 frontmatter 时）', () => {
   const html = render('**术语**：定义内容。\n')
   assert.match(html, /class="at-term"/)
 })
+
+test('列表之后的引用块与容器内段落不被误判为列表项', () => {
+  const src = [
+    '- 先出现一个列表',
+    '',
+    '> **引用小节**',
+    '>',
+    '> 引用正文一段。',
+    '',
+    '::: tip 提示',
+    '**容器小节**',
+    '',
+    '容器正文一段。',
+    ':::',
+    '',
+  ].join('\n')
+  const html = render(src)
+  assert.doesNotMatch(html, /at-step/)
+  assert.doesNotMatch(html, /at-term/)
+})
+
+test('H1 从解析后的标题提取，不被代码块里的 # 注释误导', () => {
+  const withCodeFirst = '```bash\n# shell comment\n```\n\n# 真正标题\n'
+  assert.equal(renderMarkdown(withCodeFirst, 'a.md').h1, '真正标题')
+
+  const codeOnly = '```python\n# not a heading\nprint(1)\n```\n'
+  assert.equal(renderMarkdown(codeOnly, 'a.md').h1, null)
+})
+
+test('图片协议检查大小写不敏感，且放行 docvi:/blob: 等自定义协议', () => {
+  const src = [
+    '![upper](HTTPS://example.com/a.png)',
+    '![custom](docvi://asset/ws1/b.png)',
+    '![blob](blob:https://example.com/id)',
+    '![rel](img/c.png)',
+  ].join('\n\n')
+  const { html } = renderMarkdown(src, 'guide/doc.md', { assetPrefix: 'docvi://asset/ws1' })
+  assert.match(html, /src="HTTPS:\/\/example\.com\/a\.png"/)
+  assert.match(html, /src="docvi:\/\/asset\/ws1\/b\.png"/)
+  assert.match(html, /src="blob:https:\/\/example\.com\/id"/)
+  assert.match(html, /src="docvi:\/\/asset\/ws1\/guide\/img\/c\.png"/)
+})
+
+test('非对象 frontmatter（标量或数组）安全回退为空对象', () => {
+  assert.deepEqual(renderMarkdown('---\njust-a-string\n---\n\n正文\n', 'a.md').frontmatter, {})
+  assert.deepEqual(renderMarkdown('---\n- item1\n- item2\n---\n\n正文\n', 'a.md').frontmatter, {})
+})
+
+test('共享 MarkdownIt 实例在多次渲染间互不串页', () => {
+  const first = renderMarkdown(
+    '---\nterms: false\ncolors: false\n---\n\n## 重复\n\n**术语**：定义\n\n`#ff0000`\n',
+    'a/one.md',
+    {
+      sourceLines: true,
+      assetPrefix: 'docvi://asset/ws1',
+    },
+  )
+  assert.doesNotMatch(first.html, /at-term/)
+  assert.doesNotMatch(first.html, /at-color-chip/)
+  assert.match(first.html, /data-source-line=/)
+
+  const second = renderMarkdown('## 重复\n\n**术语**：定义\n\n`#ff0000`\n', 'b/two.md')
+  assert.match(second.html, /class="at-term"/)
+  assert.match(second.html, /class="at-color-chip"/)
+  assert.doesNotMatch(second.html, /data-source-line=/)
+  assert.equal(second.outline[0]?.id, first.outline[0]?.id, '第二次渲染的 slug 不应受上次污染')
+})

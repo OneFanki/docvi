@@ -15,8 +15,13 @@ import test from 'node:test'
 
 const { MERMAID_TOKENS, mermaidThemeVariables } =
   await import('../packages/renderer-core/src/mermaid-theme.ts')
-const { buildMermaidRelation, parseMermaidEdgeId, parseMarkerRef, parseMermaidNodeId } =
-  await import('../packages/renderer-core/src/mermaid-hover.ts')
+const {
+  buildMermaidRelation,
+  enhanceMermaidSvg,
+  parseMermaidEdgeId,
+  parseMarkerRef,
+  parseMermaidNodeId,
+} = await import('../packages/renderer-core/src/mermaid-hover.ts')
 
 /* ---------- 主题映射 ---------- */
 
@@ -342,4 +347,154 @@ test('未知 / 缺失的类型回落到「图表」，不露实现词', () => {
   assert.equal(diagramTitle(''), '图表')
   // 未收录的标识也不该原样透出
   assert.equal(diagramTitle('some-new-diagram-type'), '图表')
+})
+
+/* ---------- hover 联动去重与防抖 ---------- */
+
+test('enhanceMermaidSvg：自环边只克隆一次 marker（不出现 --hot--hot），同节点子元素移动不重复 clear', () => {
+  const listeners = new Map()
+  const matches = (node, selector) => {
+    const [tag, ...classes] = selector.trim().split('.')
+    if (tag && tag !== '*' && node.tagName !== tag) return false
+    return classes.every(cls => node.classList.has(cls))
+  }
+  const descendants = node => {
+    const all = []
+    const walk = list => {
+      for (const child of list) {
+        all.push(child)
+        walk(child.children)
+      }
+    }
+    walk(node.children)
+    return all
+  }
+  const makeClassList = initial => {
+    const set = new Set((initial ?? '').split(/\s+/).filter(Boolean))
+    return {
+      add: cls => set.add(cls),
+      remove: cls => set.delete(cls),
+      has: cls => set.has(cls),
+      contains: cls => set.has(cls),
+      [Symbol.iterator]: () => set[Symbol.iterator](),
+    }
+  }
+  let removeFocusCalls = 0
+  const rootClassList = makeClassList('')
+  const origRemove = rootClassList.remove
+  rootClassList.remove = cls => {
+    if (cls === 'is-focus') removeFocusCalls += 1
+    origRemove(cls)
+  }
+
+  const root = {
+    tagName: 'svg',
+    id: 'docvi-1',
+    classList: rootClassList,
+    children: [],
+    addEventListener(type, fn) {
+      listeners.set(type, fn)
+    },
+    removeEventListener(type) {
+      listeners.delete(type)
+    },
+    querySelectorAll(selector) {
+      const all = descendants(root)
+      return selector.split(',').flatMap(part => {
+        const [parentSel, childSel] = part
+          .trim()
+          .split('>')
+          .map(item => item.trim())
+        if (!childSel) return all.filter(node => matches(node, parentSel))
+        return all.filter(
+          node =>
+            matches(node, childSel) && node.parentElement && matches(node.parentElement, parentSel),
+        )
+      })
+    },
+  }
+  const el = (tagName, id, cls, parent = root, attrs = {}) => {
+    const node = {
+      tagName,
+      id,
+      classList: makeClassList(cls),
+      attrs: { ...attrs },
+      children: [],
+      parentElement: parent,
+      getAttribute(name) {
+        return node.attrs[name] ?? null
+      },
+      setAttribute(name, value) {
+        node.attrs[name] = String(value)
+      },
+      removeAttribute(name) {
+        delete node.attrs[name]
+      },
+      appendChild(child) {
+        child.parentElement = node
+        if (!node.children.includes(child)) node.children.push(child)
+        return child
+      },
+      cloneNode() {
+        return el(
+          tagName,
+          node.id,
+          [...node.classList].join(' '),
+          { children: [] },
+          { ...node.attrs },
+        )
+      },
+      querySelector(selector) {
+        return descendants(node).find(child => matches(child, selector)) ?? null
+      },
+      querySelectorAll(selector) {
+        return descendants(node).filter(child => matches(child, selector))
+      },
+      closest(selector) {
+        let cur = node
+        while (cur && cur !== root) {
+          if (selector.split(',').some(sel => matches(cur, sel.trim()))) return cur
+          cur = cur.parentElement
+        }
+        return null
+      },
+    }
+    parent.children.push(node)
+    return node
+  }
+
+  const defs = el('defs', '', '')
+  el('marker', 'm-arrow', '', defs)
+  const nodeA = el('g', 'docvi-1-flowchart-A-0', 'node')
+  const nodeARect = el('rect', '', '', nodeA)
+  const nodeAText = el('span', '', '', nodeA)
+  el('g', 'docvi-1-flowchart-B-1', 'node')
+  const selfLoop = el('path', 'docvi-1-L_A_A_0', 'flowchart-link', root, {
+    'data-id': 'L_A_A_0',
+    'marker-end': 'url(#m-arrow)',
+  })
+
+  const cleanup = enhanceMermaidSvg(root)
+  const onOver = listeners.get('pointerover')
+  assert.ok(onOver)
+
+  // 第一次悬停节点 A：克隆 m-arrow--hot，绝不出现 m-arrow--hot--hot
+  onOver({ target: nodeARect })
+  assert.equal(selfLoop.getAttribute('marker-end'), 'url(#m-arrow--hot)')
+  const markerIds = defs.children.map(m => m.id)
+  assert.deepEqual(markerIds, ['m-arrow', 'm-arrow--hot'])
+
+  // 指针在节点 A 内部子元素之间移动：activeKey 未变，不重复 clear
+  const before = removeFocusCalls
+  onOver({ target: nodeAText })
+  assert.equal(removeFocusCalls, before, '同一节点内移动不应反复 clear')
+
+  // 移到空白处触发一次 clear，继续在空白处移动不再重复 clear
+  const bg = el('rect', '', 'bg', root)
+  onOver({ target: bg })
+  assert.equal(removeFocusCalls, before + 1)
+  onOver({ target: bg })
+  assert.equal(removeFocusCalls, before + 1, '连续在空白区移动不应反复 clear')
+
+  cleanup()
 })

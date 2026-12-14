@@ -78,6 +78,23 @@ test('trimToBytes 空数组不抛异常', () => {
   assert.deepEqual(trimToBytes([], 100), [])
 })
 
+test('trimToBytes 按 UTF-8 字节数裁剪多字节中文，不超出真实磁盘预算', () => {
+  const encoder = new TextEncoder()
+  const items = Array.from({ length: 30 }, (_, index) => ({
+    at: index,
+    // 每个汉字在 UTF-16 里是 1 字符、在 UTF-8 里占 3 字节
+    scene: '中'.repeat(30),
+  }))
+  const fullJson = JSON.stringify(items)
+  // 故意取一个「小于 UTF-8 字节数、大于 UTF-16 length」的预算
+  const maxBytes = fullJson.length + 100
+  assert.ok(encoder.encode(fullJson).byteLength > maxBytes)
+  const kept = trimToBytes(items, maxBytes)
+  assert.ok(kept.length > 0 && kept.length < items.length)
+  assert.ok(encoder.encode(JSON.stringify(kept)).byteLength <= maxBytes)
+  assert.equal(kept[kept.length - 1].at, 29, '应保留最新的一端')
+})
+
 test('clampText 截断超长文本并加省略号', () => {
   const long = 'a'.repeat(PERF_TEXT_MAX + 50)
   const clamped = clampText(long)

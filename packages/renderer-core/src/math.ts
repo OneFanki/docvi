@@ -41,6 +41,8 @@ import type { MarkdownIt as MarkdownItInstance, StateBlock, StateInline, Token }
 const DOLLAR = 0x24
 const SPACE = 0x20
 const TAB = 0x09
+const BACKSLASH = 0x5c
+const BACKTICK = 0x60
 const TAB_DIGIT_LO = 0x30
 const TAB_DIGIT_HI = 0x39
 
@@ -58,7 +60,7 @@ const TAB_DIGIT_HI = 0x39
  */
 function delimAt(src: string, pos: number, posMax: number): { open: boolean; close: boolean } {
   const prev = pos > 0 ? src.charCodeAt(pos - 1) : -1
-  const next = pos + 1 <= posMax ? src.charCodeAt(pos + 1) : -1
+  const next = pos + 1 < posMax ? src.charCodeAt(pos + 1) : -1
   const nextIsDigit = next >= TAB_DIGIT_LO && next <= TAB_DIGIT_HI
   return {
     open: prev !== DOLLAR && next !== SPACE && next !== TAB && next !== DOLLAR,
@@ -70,8 +72,8 @@ function delimAt(src: string, pos: number, posMax: number): { open: boolean; clo
  * 行内公式 `$…$`。
  *
  * 插在 `escape` 之后、`backticks` 之前：
- *  - 在 escape 之后 → `\$` 已被吃成字面美元，这里看不到它，天然不用处理转义；
- *  - 在 backticks 之前 → 行内代码里的 `$x$` 由代码规则整段吃掉，不会被误认成公式。
+ *  - 在 escape 之后 → 开头的 `\$` 已被吃成字面美元；扫描闭合 `$` 时主动跳过内部 `\$` 转义；
+ *  - 在 backticks 之前 → 扫描闭合 `$` 时跳过完整反引号代码段，避免未闭合的 `$` 跨进 `` `$x` ``。
  */
 function mathInlineRule(state: StateInline, silent: boolean): boolean {
   const { src } = state
@@ -80,7 +82,35 @@ function mathInlineRule(state: StateInline, silent: boolean): boolean {
 
   let end = -1
   for (let pos = state.pos + 1; pos < state.posMax; pos += 1) {
-    if (src.charCodeAt(pos) !== DOLLAR) continue
+    const ch = src.charCodeAt(pos)
+    if (ch === BACKSLASH) {
+      // 跳过转义字符（例如公式内的 `\$` 或 `\\`），防止被当成闭合定界符
+      pos += 1
+      continue
+    }
+    if (ch === BACKTICK) {
+      // 跳过完整行内代码段（支持单/多反引号），避免 `$5 and \`$x\`` 跨代码段配对
+      let ticks = 1
+      while (pos + ticks < state.posMax && src.charCodeAt(pos + ticks) === BACKTICK) ticks += 1
+      let scan = pos + ticks
+      let matchedClose = -1
+      while (scan < state.posMax) {
+        if (src.charCodeAt(scan) === BACKTICK) {
+          let run = 1
+          while (scan + run < state.posMax && src.charCodeAt(scan + run) === BACKTICK) run += 1
+          if (run === ticks) {
+            matchedClose = scan + run - 1
+            break
+          }
+          scan += run
+          continue
+        }
+        scan += 1
+      }
+      pos = matchedClose >= 0 ? matchedClose : pos + ticks - 1
+      continue
+    }
+    if (ch !== DOLLAR) continue
     if (!delimAt(src, pos, state.posMax).close) continue
     end = pos
     break
@@ -112,6 +142,9 @@ function mathBlockRule(
   endLine: number,
   silent: boolean,
 ): boolean {
+  // 4 空格以上缩进属于 CommonMark 缩进代码块，不按块级公式解析
+  if ((state.sCount[startLine] ?? 0) - state.blkIndent >= 4) return false
+
   // 行号一定落在 bMarks 范围内（markdown-it 保证），但 noUncheckedIndexedAccess 不知道
   const startChar = state.bMarks[startLine]
   const startShift = state.tShift[startLine]
@@ -123,9 +156,11 @@ function mathBlockRule(
 
   const firstRest = state.src.slice(start + 2, max)
 
-  // 单行形式：闭合之后只能剩空白
+  // 单行形式：闭合之后只能剩空白；若同行闭合后仍有正文则直接退回普通文本，
+  // 绝不能继续向下跨行吞并后续的 $$ 块
   const singleClose = firstRest.indexOf('$$')
-  if (singleClose >= 0 && firstRest.slice(singleClose + 2).trim() === '') {
+  if (singleClose >= 0) {
+    if (firstRest.slice(singleClose + 2).trim() !== '') return false
     const tex = firstRest.slice(0, singleClose).trim()
     if (!tex) return false
     if (silent) return true

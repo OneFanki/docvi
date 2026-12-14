@@ -138,6 +138,12 @@ export function mergeBounded<T>(history: readonly T[], incoming: readonly T[], l
  * 用字段数乘常数估出来的大小在中文 detail 上会偏小一半。这里只在落盘前调用
  * 一次，成本可接受。
  */
+const utf8Encoder = new TextEncoder()
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength
+}
+
 export function trimToBytes<T>(
   items: readonly T[],
   maxBytes: number,
@@ -146,10 +152,10 @@ export function trimToBytes<T>(
   if (items.length === 0) return []
   let kept = [...items]
   // 二分不掉的原因：每次至少丢 1 条，最多 items.length 次，循环必然终止
-  while (kept.length > 1 && serialize(kept).length > maxBytes) {
+  while (kept.length > 1 && utf8ByteLength(serialize(kept)) > maxBytes) {
     // 丢掉大约 1/8，既快又不会丢掉过多
     const drop = Math.max(1, Math.floor(kept.length / 8))
     kept = kept.slice(drop)
   }
-  return kept.length === 1 && serialize(kept).length > maxBytes ? [] : kept
+  return kept.length === 1 && utf8ByteLength(serialize(kept)) > maxBytes ? [] : kept
 }

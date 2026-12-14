@@ -78,7 +78,9 @@ function splitFrontmatter(src: string): {
   // match[0] 以换行结尾：按行切最后一段是空串，减 1 才是行数
   const lineOffset = Math.max(0, match[0].split(/\r?\n/).length - 1)
   try {
-    const data = (parseYaml(match[1] ?? '') as Frontmatter) ?? {}
+    const parsed: unknown = parseYaml(match[1] ?? '')
+    const data: Frontmatter =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Frontmatter) : {}
     return { data, content: src.slice(match[0].length), error: null, lineOffset }
   } catch (error) {
     return {
@@ -199,22 +201,33 @@ function tableColumnCount(tokens: Token[], openIndex: number): number {
  *   ③ 列表项 strong 独占首段且后面还有正文 → 步骤标题
  *   ④ 其他不动（正文强调句、行内加粗不误伤）
  */
-function promoteTermParagraphs(md: MarkdownItInstance, enabled: () => boolean): void {
+function readRenderEnv(env: unknown): RenderEnv | undefined {
+  if (!env || typeof env !== 'object') return undefined
+  return env as RenderEnv
+}
+
+function promoteTermParagraphs(md: MarkdownItInstance): void {
   md.core.ruler.push('docvi_term_blocks', state => {
-    if (!enabled()) return
+    const env = readRenderEnv(state.env)
+    if (env?.termBlocks === false) return
     const tokens = state.tokens
+    let listItemDepth = 0
     for (let i = 0; i < tokens.length; i += 1) {
       const open = tokens[i]
-      if (open?.type !== 'paragraph_open') continue
+      if (!open) continue
+      if (open.type === 'list_item_open') {
+        listItemDepth += 1
+        continue
+      }
+      if (open.type === 'list_item_close') {
+        listItemDepth = Math.max(0, listItemDepth - 1)
+        continue
+      }
+      if (open.type !== 'paragraph_open') continue
       const inline = tokens[i + 1]
       if (!inline || inline.type !== 'inline' || !inline.children) continue
       const topLevel = open.level === 0
-      const inListItem =
-        open.level > 0 &&
-        tokens
-          .slice(0, i)
-          .reverse()
-          .find(token => token.type === 'list_item_open') !== undefined
+      const inListItem = listItemDepth > 0
       if (!topLevel && !inListItem) continue
 
       const children = inline.children
@@ -345,7 +358,7 @@ function taskLists(md: MarkdownItInstance): void {
   })
 }
 
-interface BuildContext {
+interface RenderEnv {
   docPath: string
   prefix: string
   /**
@@ -356,14 +369,17 @@ interface BuildContext {
    * 两者共用一个前缀时，图片会被拼成 `docvi://app/img/a.png` 落到渲染产物目录，
    * 结果是破图——所以必须能分开指定。
    */
-  assetPrefix?: string
+  assetPrefix: string
   colorChips: boolean
   termBlocks: boolean
   /** 原文件里正文首行的 0-based 行号（有 frontmatter 时 > 0） */
   lineOffset: number
   /** 是否给块级元素标注 data-source-line（分屏同步用） */
   sourceLines: boolean
-  onAnchor?: (token: Token, info: { slug: string; title: string }) => void
+  outline: OutlineEntry[]
+  h1: string | null
+  [key: string]: unknown
+  [key: symbol]: unknown
 }
 
 /**
@@ -375,8 +391,11 @@ interface BuildContext {
  *
  * 只标块级 token（它们才有 map）；行内 token 由所在块代表。
  */
-function annotateSourceLines(md: MarkdownItInstance, lineOffset: number): void {
+function annotateSourceLines(md: MarkdownItInstance): void {
   md.core.ruler.push('docvi_source_lines', state => {
+    const env = readRenderEnv(state.env)
+    if (!env?.sourceLines) return
+    const { lineOffset } = env
     for (const token of state.tokens) {
       if (!token.map) continue
       token.attrSet('data-source-line', String(token.map[0] + lineOffset))
@@ -391,16 +410,35 @@ function lineAttr(token: Token | undefined): string {
     : ` data-source-line="${escapeHtml(String(value))}"`
 }
 
-function createMarkdownIt(ctx: BuildContext): MarkdownItInstance {
+function headingPlainText(inline: Token | undefined): string {
+  const children = inline?.children
+  if (!children) return ''
+  let text = ''
+  for (const child of children) {
+    if (child.type === 'text' || child.type === 'code_inline') text += child.content
+  }
+  return text
+}
+
+/**
+ * 复用单一模块级 MarkdownIt 实例，按次通过 `env` 传入文档状态。
+ *
+ * 避免 Live Preview 中每个块级 Widget（代码块 / 表格 / 图片 / mermaid）重复构造
+ * MarkdownIt + LinkifyIt 与整套插件链。所有按次可变状态（docPath、prefix、
+ * assetPrefix、colorChips、termBlocks、lineOffset、sourceLines、outline、h1）
+ * 全部挂在当次调用的 `env` 上，无模块级串页风险。
+ */
+function createSharedMarkdownIt(): MarkdownItInstance {
   const md: MarkdownItInstance = new MarkdownIt({ html: true, linkify: true, typographer: true })
-  const { docPath, prefix } = ctx
-  const assetPrefix = ctx.assetPrefix ?? prefix
 
   // 链接：站内 .md → 规范路径（.html/外链/资产不动），目标页由宿主路由接管
   const defaultLinkOpen =
     md.renderer.rules.link_open ??
     ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options))
   md.renderer.rules.link_open = (tokens, idx, options_, env, self) => {
+    const renderEnv = readRenderEnv(env)
+    const docPath = renderEnv?.docPath ?? ''
+    const prefix = renderEnv?.prefix ?? ''
     const href = tokens[idx]?.attrGet('href')
     if (href !== null && href !== undefined) {
       const resolved = resolveLink(String(href), docPath)
@@ -419,8 +457,11 @@ function createMarkdownIt(ctx: BuildContext): MarkdownItInstance {
     md.renderer.rules.image ??
     ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options))
   md.renderer.rules.image = (tokens, idx, options_, env, self) => {
+    const renderEnv = readRenderEnv(env)
+    const docPath = renderEnv?.docPath ?? ''
+    const assetPrefix = renderEnv?.assetPrefix ?? renderEnv?.prefix ?? ''
     const src = tokens[idx]?.attrGet('src')
-    if (src !== null && src !== undefined && !/^(https?:|data:|\/\/)/.test(String(src))) {
+    if (src !== null && src !== undefined && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(String(src))) {
       const baseDir = docPath.includes('/') ? docPath.slice(0, docPath.lastIndexOf('/')) : ''
       const next = toRootRelative(String(src), baseDir)
       tokens[idx]?.attrSet('src', assetPrefix ? assetPrefix + next : next)
@@ -428,13 +469,20 @@ function createMarkdownIt(ctx: BuildContext): MarkdownItInstance {
     return defaultImage(tokens, idx, options_, env, self)
   }
 
-  // 标题锚点 + permalink；callback 采集大纲。
-  // ariaHidden：`#` 只是视觉提示，读屏器不该把它当标题文字念出来；
-  // 大纲与标签的标题另有 token 文本来源，不依赖这里。
-  //
-  // placement: 'before' 是硬要求：默认把 `<a>` 放在标题文字**之后**，
-  // 配合 CSS 的 float:left 时，长标题折行会让 `#` 落到**最后一行**行首
-  // （实测 h1「Product Knowledge Agent Guide」两行时 `#` 跑到第二行）。
+  // 在 anchor 插件插入 permalink 符号之前记录标题纯文本，再在 anchor 生成 id 之后
+  // 统一采集大纲与首个 H1（绝不用正则扫原文，避免把代码块里的 `# 注释` 误当 H1）
+  md.core.ruler.push('docvi_heading_titles', state => {
+    const tokens = state.tokens
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i]
+      if (token?.type !== 'heading_open') continue
+      const title = headingPlainText(tokens[i + 1])
+      token.meta = { ...(token.meta as Record<string, unknown> | null), docviTitle: title }
+    }
+  })
+
+  // 标题锚点 + permalink；placement: 'before' 是硬要求：默认把 `<a>` 放在标题文字
+  // 之后，配合 CSS 的 float:left 时，长标题折行会让 `#` 落到最后一行行首。
   // 放在文字之前，定位点就永远跟着第一行。
   md.use(anchor, {
     slugify,
@@ -443,7 +491,25 @@ function createMarkdownIt(ctx: BuildContext): MarkdownItInstance {
       ariaHidden: true,
       placement: 'before',
     }),
-    callback: ctx.onAnchor,
+  })
+
+  md.core.ruler.push('docvi_collect_headings', state => {
+    const env = readRenderEnv(state.env)
+    if (!env) return
+    for (const token of state.tokens) {
+      if (token.type !== 'heading_open') continue
+      const level = Number(token.tag.slice(1))
+      const rawId = token.attrGet('id')
+      const id = rawId === null || rawId === undefined ? '' : String(rawId)
+      const title = (token.meta as { docviTitle?: string } | null)?.docviTitle ?? ''
+      if (level === 1 && env.h1 === null) {
+        const trimmed = title.trim()
+        if (trimmed) env.h1 = trimmed
+      }
+      if (level === 2 || level === 3) {
+        env.outline.push({ level, text: title, id })
+      }
+    }
   })
 
   // 自定义容器（::: tip 标题 … :::）
@@ -514,7 +580,8 @@ function createMarkdownIt(ctx: BuildContext): MarkdownItInstance {
   md.renderer.rules.code_inline = (tokens, idx, options, env, self) => {
     const token = tokens[idx]
     if (!token) return ''
-    const color = ctx.colorChips ? colorLiteral(token.content) : null
+    const colorChips = readRenderEnv(env)?.colorChips !== false
+    const color = colorChips ? colorLiteral(token.content) : null
     if (!color) return defaultCodeInline(tokens, idx, options, env, self)
     return (
       `<code class="at-color-literal"><span class="at-color-chip" aria-hidden="true" style="background-color:${color}"></span>` +
@@ -545,14 +612,16 @@ function createMarkdownIt(ctx: BuildContext): MarkdownItInstance {
   md.renderer.rules.table_close = (tokens, idx, options_, env, self) =>
     `${defaultTableClose(tokens, idx, options_, env, self)}</div>\n`
 
-  if (ctx.sourceLines) annotateSourceLines(md, ctx.lineOffset)
-  promoteTermParagraphs(md, () => ctx.termBlocks)
+  annotateSourceLines(md)
+  promoteTermParagraphs(md)
   taskLists(md)
   // 数学公式：$…$ 行内、行首 $$…$$ 成块。理由与语法见 math.ts
   registerMath(md)
 
   return md
 }
+
+const sharedMarkdownIt = createSharedMarkdownIt()
 
 /** 渲染一篇文档：frontmatter + 正文 HTML + 大纲（h2/h3） */
 export function renderMarkdown(
@@ -562,8 +631,7 @@ export function renderMarkdown(
 ): RenderResult {
   const { data, content, error, lineOffset } = splitFrontmatter(src)
   const sourceLines = options.sourceLines === true
-  const outline: OutlineEntry[] = []
-  const md = createMarkdownIt({
+  const env: RenderEnv = {
     docPath,
     prefix: options.urlPrefix ?? '',
     // 未显式给出时图片与链接同前缀（分享页、容器版都是同一地址空间）
@@ -572,11 +640,9 @@ export function renderMarkdown(
     termBlocks: data.terms !== false,
     lineOffset: sourceLines ? lineOffset : 0,
     sourceLines,
-    onAnchor: (token, info) => {
-      const level = Number(token.tag.slice(1))
-      if (level === 2 || level === 3) outline.push({ level, text: info.title, id: info.slug })
-    },
-  })
+    outline: [],
+    h1: null,
+  }
   /*
    * 原生 `<iframe>` 的 src 归一。
    *
@@ -588,13 +654,8 @@ export function renderMarkdown(
    * `<iframe src="./demo.html">` 会被解析到渲染产物目录（docvi://app/…）
    * 而 404。补上之后「在 md 里嵌一个本地 html 图解」是标准写法，不依赖组件。
    */
-  const html = rewriteIframeSrc(
-    md.render(content),
-    docPath,
-    options.assetPrefix ?? options.urlPrefix ?? '',
-  )
-  const h1 = /^#\s+(.+)$/m.exec(content)?.[1]?.trim() ?? null
-  return { html, frontmatter: data, h1, outline, error }
+  const html = rewriteIframeSrc(sharedMarkdownIt.render(content, env), docPath, env.assetPrefix)
+  return { html, frontmatter: data, h1: env.h1, outline: env.outline, error }
 }
 
 export interface FrontmatterSnapshot {

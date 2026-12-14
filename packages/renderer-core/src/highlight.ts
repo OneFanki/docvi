@@ -83,6 +83,7 @@ const LANG_ALIASES: Record<string, string> = {
 }
 
 let highlighterPromise: Promise<HighlighterCore> | null = null
+const loadingLanguages = new Map<string, Promise<void>>()
 
 /**
  * 把语言模块的导出归一成 `loadLanguage` 可接受的形态。
@@ -97,31 +98,36 @@ function langDefs(mod: { default?: unknown } | unknown): unknown {
 }
 
 async function getHighlighter(): Promise<HighlighterCore> {
-  highlighterPromise ??= (async () => {
-    const [lightTheme, darkTheme] = await Promise.all([
-      import('@shikijs/themes/github-light'),
-      import('@shikijs/themes/github-dark'),
-    ])
-    const langs = await Promise.all(
-      PRELOAD_LANGS.map(async id => {
-        const loader = LANG_IMPORTS[id]
-        return loader ? langDefs(await loader()) : null
-      }),
-    )
-    return createHighlighterCore({
-      themes: [lightTheme.default ?? lightTheme, darkTheme.default ?? darkTheme],
-      langs: langs.flatMap(def => (Array.isArray(def) ? def : [def])).filter(Boolean) as never,
-      /**
-       * 用 Oniguruma（wasm）而不是 JavaScript 正则引擎。
-       *
-       * 实测（S1）：JS 引擎会把 Oniguruma 语法翻译成 JS 正则，产物里带一个
-       * 18KB 的单行 Unicode 字符类表 + 大量匹配器代码；Oniguruma 引擎只有一段
-       * wasm（独立资源、可缓存、不进 JS 包）。wasm 需要 CSP 的
-       * `wasm-unsafe-eval`（见 index.html，否则编译被拦、高亮静默失败）。
-       */
-      engine: createOnigurumaEngine(import('@shikijs/engine-oniguruma/wasm-inlined')),
+  if (!highlighterPromise) {
+    highlighterPromise = (async () => {
+      const [lightTheme, darkTheme] = await Promise.all([
+        import('@shikijs/themes/github-light'),
+        import('@shikijs/themes/github-dark'),
+      ])
+      const langs = await Promise.all(
+        PRELOAD_LANGS.map(async id => {
+          const loader = LANG_IMPORTS[id]
+          return loader ? langDefs(await loader()) : null
+        }),
+      )
+      return createHighlighterCore({
+        themes: [lightTheme.default ?? lightTheme, darkTheme.default ?? darkTheme],
+        langs: langs.flatMap(def => (Array.isArray(def) ? def : [def])).filter(Boolean) as never,
+        /**
+         * 用 Oniguruma（wasm）而不是 JavaScript 正则引擎。
+         *
+         * 实测（S1）：JS 引擎会把 Oniguruma 语法翻译成 JS 正则，产物里带一个
+         * 18KB 的单行 Unicode 字符类表 + 大量匹配器代码；Oniguruma 引擎只有一段
+         * wasm（独立资源、可缓存、不进 JS 包）。wasm 需要 CSP 的
+         * `wasm-unsafe-eval`（见 index.html，否则编译被拦、高亮静默失败）。
+         */
+        engine: createOnigurumaEngine(import('@shikijs/engine-oniguruma/wasm-inlined')),
+      })
+    })().catch(error => {
+      highlighterPromise = null
+      throw error
     })
-  })()
+  }
   return highlighterPromise
 }
 
@@ -130,20 +136,36 @@ function normalizeLang(lang: string): string {
   return LANG_ALIASES[lower] ?? lower
 }
 
-async function highlightCode(code: string, lang: string): Promise<string> {
-  const highlighter = await getHighlighter()
-  const normalized = normalizeLang(lang)
-  const isLoaded = highlighter.getLoadedLanguages().includes(normalized)
-
-  if (!isLoaded) {
-    const loader = LANG_IMPORTS[normalized]
-    if (!loader) return plainBlock(code)
-    try {
+async function ensureLanguage(
+  highlighter: HighlighterCore,
+  normalized: string,
+  loader: () => Promise<{ default: unknown }>,
+): Promise<void> {
+  if (highlighter.getLoadedLanguages().includes(normalized)) return
+  let pending = loadingLanguages.get(normalized)
+  if (!pending) {
+    pending = (async () => {
       const mod = await loader()
       await highlighter.loadLanguage(langDefs(mod) as never)
-    } catch {
-      return plainBlock(code)
-    }
+    })().finally(() => {
+      loadingLanguages.delete(normalized)
+    })
+    loadingLanguages.set(normalized, pending)
+  }
+  await pending
+}
+
+async function highlightCode(code: string, lang: string): Promise<string> {
+  const normalized = normalizeLang(lang)
+  // 先查支持列表：text 或未收录语言直接退回纯文本块，避免无谓加载 Shiki WASM
+  const loader = LANG_IMPORTS[normalized]
+  if (!loader) return plainBlock(code)
+
+  const highlighter = await getHighlighter()
+  try {
+    await ensureLanguage(highlighter, normalized, loader)
+  } catch {
+    return plainBlock(code)
   }
 
   try {
@@ -170,7 +192,7 @@ export async function highlightPass(root: HTMLElement): Promise<void> {
   const blocks = Array.from(placeholders)
   for (const [index, codeEl] of blocks.entries()) {
     const wrapper = codeEl.closest<HTMLElement>('div[class*="language-"]')
-    if (!wrapper || wrapper.dataset.highlighted) continue
+    if (!wrapper || !wrapper.isConnected || wrapper.dataset.highlighted) continue
     /*
      * ASCII 图必须跳过：它们的 `<code>` 里已经是渲染管线生成的定宽 span
      * （见 ascii-align.ts），而高亮是「读 textContent → 重建 HTML」，
@@ -184,6 +206,7 @@ export async function highlightPass(root: HTMLElement): Promise<void> {
     wrapper.dataset.highlighted = '1'
     try {
       const html = await highlightCode(code, lang)
+      if (!wrapper.isConnected) continue
       const pre = wrapper.querySelector('pre')
       if (pre) {
         pre.outerHTML = html

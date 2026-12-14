@@ -217,7 +217,13 @@ function bool(value: unknown, fallback: boolean): boolean {
  * 不该让整个应用退回默认主题——只丢弃这一项即可。
  */
 export function normalizeSettings(raw: unknown): AppSettings {
-  if (!raw || typeof raw !== 'object') return { ...DEFAULT_SETTINGS }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...DEFAULT_SETTINGS,
+      tabs: { ...DEFAULT_SETTINGS.tabs },
+      desktop: { ...DEFAULT_SETTINGS.desktop },
+    }
+  }
   const record = raw as Record<string, unknown>
   /*
    * 主题旧形状是 { ui, doc, editor } 三个维度。统一后只取 ui 作为唯一种子：

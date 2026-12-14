@@ -9,6 +9,7 @@ import test from 'node:test'
 
 const { normalizeSettings, DEFAULT_SETTINGS, TAB_WIDTH_MAX } =
   await import('../packages/shared/src/settings.ts')
+const { sanitizeThemeTokens } = await import('../packages/shared/src/share-theme.ts')
 
 test('空值 / 非对象回退默认设置', () => {
   assert.deepEqual(normalizeSettings(null), DEFAULT_SETTINGS)
@@ -89,4 +90,53 @@ test('源码折行默认开启，非法值回退默认', () => {
   // 手改成任意字符串只丢弃这一项
   assert.equal(normalizeSettings({ editorWrap: 'auto' }).editorWrap, 'wrap')
   assert.equal(normalizeSettings({ editorWrap: 1 }).editorWrap, 'wrap')
+})
+
+test('无效输入返回的默认设置是深拷贝，修改嵌套对象不污染 DEFAULT_SETTINGS', () => {
+  const first = normalizeSettings(null)
+  first.tabs.maxTabs = 99
+  first.desktop.closeToTray = false
+  assert.equal(DEFAULT_SETTINGS.tabs.maxTabs, 0)
+  assert.equal(DEFAULT_SETTINGS.desktop.closeToTray, true)
+
+  const second = normalizeSettings(undefined)
+  assert.equal(second.tabs.maxTabs, 0)
+  assert.equal(second.desktop.closeToTray, true)
+})
+
+test('sanitizeThemeTokens：放行合法色值与安全 color-mix，拦截注入载荷', () => {
+  const clean = sanitizeThemeTokens({
+    '--dv-doc-bg': '#171a1f',
+    '--dv-doc-text': 'rgb(230, 230, 230)',
+    '--dv-doc-accent': 'hsl(34, 65%, 60%)',
+    '--dv-doc-ref': 'var(--dv-doc-bg)',
+    '--dv-doc-mix-1': 'color-mix(in srgb, var(--dv-doc-accent) 45%, transparent)',
+    '--dv-doc-mix-2': 'color-mix(in oklch, #ffffff 20%, rgb(10, 20, 30) 80%)',
+    '--dv-evil-tag': 'color-mix(in srgb, </style><script>alert(1)</script>, red)',
+    '--dv-evil-url': 'color-mix(in srgb, url(https://evil.example/x), #fff)',
+    '--dv-evil-expr': 'color-mix(in srgb, expression(alert(1)), #fff)',
+    '--dv-evil-quote': 'color-mix(in srgb, "foo", #fff)',
+    '--dv-evil-squote': "color-mix(in srgb, 'foo', #fff)",
+    '--dv-evil-slash': 'color-mix(in srgb, \\61, #fff)',
+    '--dv-evil-var': 'color-mix(in srgb, var(--other-var) 50%, #fff)',
+  })
+
+  assert.equal(clean['--dv-doc-bg'], '#171a1f')
+  assert.equal(clean['--dv-doc-text'], 'rgb(230, 230, 230)')
+  assert.equal(clean['--dv-doc-accent'], 'hsl(34, 65%, 60%)')
+  assert.equal(clean['--dv-doc-ref'], 'var(--dv-doc-bg)')
+  assert.equal(clean['--dv-doc-mix-1'], 'color-mix(in srgb, var(--dv-doc-accent) 45%, transparent)')
+  assert.equal(clean['--dv-doc-mix-2'], 'color-mix(in oklch, #ffffff 20%, rgb(10, 20, 30) 80%)')
+
+  for (const key of [
+    '--dv-evil-tag',
+    '--dv-evil-url',
+    '--dv-evil-expr',
+    '--dv-evil-quote',
+    '--dv-evil-squote',
+    '--dv-evil-slash',
+    '--dv-evil-var',
+  ]) {
+    assert.equal(key in clean, false, `${key} 必须被拦截`)
+  }
 })

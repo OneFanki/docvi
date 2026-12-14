@@ -38,8 +38,22 @@ export function pluginThemeId(plugin: string, themeId: string): string {
  * 也不让插件在别人的窗口上画任意东西。
  */
 const VARIABLE_RE = /^--dv-[a-z0-9-]+$/
-const VALUE_RE =
-  /^(?:#[0-9a-f]{3,8}|(?:rgb|hsl)a?\([0-9.,%\s/]+\)|color-mix\([^;{}]+\)|var\(--dv-[a-z0-9-]+\))$/i
+const SIMPLE_COLOR_SRC =
+  '(?:#[0-9a-f]{3,8}|(?:rgb|hsl)a?\\([0-9.,%\\s/]+\\)|var\\(--dv-[a-z0-9-]+\\)|transparent|currentcolor|black|white)'
+const COLOR_MIX_SPACE_SRC =
+  '(?:srgb(?:-linear)?|display-p3|a98-rgb|prophoto-rgb|rec2020|lab|oklab|xyz(?:-d(?:50|65))?|(?:hsl|hwb|lch|oklch)(?:\\s+(?:shorter|longer|increasing|decreasing)\\s+hue)?)'
+const COLOR_MIX_ARG_SRC = `(?:\\d+(?:\\.\\d+)?%\\s+${SIMPLE_COLOR_SRC}|${SIMPLE_COLOR_SRC}(?:\\s+\\d+(?:\\.\\d+)?%)?)`
+const COLOR_MIX_RE = new RegExp(
+  `^color-mix\\(\\s*in\\s+${COLOR_MIX_SPACE_SRC}\\s*,\\s*${COLOR_MIX_ARG_SRC}\\s*,\\s*${COLOR_MIX_ARG_SRC}\\s*\\)$`,
+  'i',
+)
+const VALUE_RE = /^(?:#[0-9a-f]{3,8}|(?:rgb|hsl)a?\([0-9.,%\s/]+\)|var\(--dv-[a-z0-9-]+\))$/i
+const UNSAFE_VALUE_RE = /[<>'"\\]|url\s*\(|expression\s*\(/i
+
+function isSafeTokenValue(value: string): boolean {
+  if (UNSAFE_VALUE_RE.test(value)) return false
+  return VALUE_RE.test(value) || COLOR_MIX_RE.test(value)
+}
 
 /** 读一份插件主题 token 表（`themes/*.json` 的形状），丢弃不合规的键值 */
 export function sanitizeThemeTokens(raw: unknown): Record<string, string> {
@@ -49,7 +63,7 @@ export function sanitizeThemeTokens(raw: unknown): Record<string, string> {
     if (!VARIABLE_RE.test(name)) continue
     if (typeof value !== 'string') continue
     const trimmed = value.trim()
-    if (!VALUE_RE.test(trimmed)) continue
+    if (!isSafeTokenValue(trimmed)) continue
     clean[name] = trimmed
   }
   return clean

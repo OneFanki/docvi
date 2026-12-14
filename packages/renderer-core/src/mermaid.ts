@@ -17,7 +17,14 @@ let initializedKey = ''
 let renderSeq = 0
 
 async function loadMermaid(): Promise<MermaidApi> {
-  modulePromise ??= import('mermaid').then(mod => mod.default as MermaidApi)
+  if (!modulePromise) {
+    modulePromise = import('mermaid')
+      .then(mod => mod.default as MermaidApi)
+      .catch(error => {
+        modulePromise = null
+        throw error
+      })
+  }
   return modulePromise
 }
 
@@ -107,24 +114,29 @@ export async function mermaidPass(
   const mermaid = await loadMermaid()
   // mermaid 11 允许重复 initialize 覆盖配置。旧实现的模块级 promise 缓存让
   // initialize 只跑一次——换主题后新渲染的图仍用首次配色（实测踩到）。
-  if (initializedKey !== themeKey) {
+  const ensureTheme = (): void => {
+    if (initializedKey === themeKey) return
     mermaid.initialize({
       startOnLoad: false,
-      securityLevel: 'loose',
+      securityLevel: 'strict',
       fontFamily: 'var(--dv-font-sans), sans-serif',
       theme: 'base',
       themeVariables: vars,
     })
     initializedKey = themeKey
   }
+  ensureTheme()
 
   for (const pre of blocks) {
-    if (pre.dataset.mermaidDone) continue
+    if (!pre.isConnected || pre.dataset.mermaidDone) continue
     const code = pre.textContent ?? ''
     pre.dataset.mermaidDone = '1'
     try {
+      // 并发渲染（例如离屏导出切主题）可能在 await 间隙覆盖全局配置，每次 render 前复核
+      ensureTheme()
       const { svg } = await mermaid.render(`docvi-mermaid-${++renderSeq}`, code)
-      const holder = document.createElement('div')
+      if (!pre.isConnected) continue
+      const holder = doc.createElement('div')
       holder.className = 'at-mermaid'
       holder.innerHTML = svg
       // 先挂进文档再挂联动：hover 的标签错层要读 getBBox()，未挂载的 SVG 上它全 0
@@ -133,7 +145,7 @@ export async function mermaidPass(
       // 解析不了结构的图类型返回 noop，保持 mermaid 原样
       if (el) enhanceMermaidSvg(el)
       if (options.expandable && el) {
-        const button = document.createElement('button')
+        const button = doc.createElement('button')
         button.type = 'button'
         button.className = 'at-mermaid__expand'
         button.setAttribute('aria-label', '全屏查看')

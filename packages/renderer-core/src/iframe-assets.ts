@@ -14,24 +14,30 @@
  * iframe 保持没有——它本来就该被当作「作者自己承担风险」。
  */
 
-/** 是否是需要归一的内联相对路径（外链、协议相对、data:、绝对路径都不动） */
-function isRelativeAssetPath(src: string): boolean {
+/** 是否是需要归一的站内资产路径（外链、协议相对、data:、锚点与已带前缀的都不动） */
+function isRewritableAssetPath(src: string, assetPrefix: string): boolean {
   if (!src) return false
-  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(src)) return false
+  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(src)) return false
+  const cleanPrefix = assetPrefix.replace(/\/+$/, '')
+  if (cleanPrefix && (src === cleanPrefix || src.startsWith(`${cleanPrefix}/`))) return false
   return true
 }
 
 /**
- * 把相对路径按文档所在目录转成根相对路径。
+ * 把相对或根相对路径按文档所在目录转成根相对路径（保留 `?query` / `#hash` 后缀）。
  *
  * 与图片共用同一套语义：`./a/b.html` 与 `a/b.html` 等价，`../x.html` 允许
- * 上溯（内容根内的正常相对引用）。上溯到根之外的部分会被裁掉——渲染层没有
- * 能力判断内容根边界，交给宿主的资产协议在服务端做 containment（那里有
- * 真实的工作区根，见主进程 handleAssetRequest）。
+ * 上溯（内容根内的正常相对引用），`/abs/x.html` 直接相对内容根解析。
+ * 上溯到根之外的部分会被裁掉——渲染层没有能力判断内容根边界，交给宿主的
+ * 资产协议在服务端做 containment（那里有真实的工作区根，见主进程 handleAssetRequest）。
  */
 export function toRootRelative(src: string, baseDir: string): string {
-  const clean = src.replace(/^\.\//, '')
-  const base = baseDir ? baseDir.split('/').filter(Boolean) : []
+  const suffixIndex = src.search(/[?#]/)
+  const pathPart = suffixIndex >= 0 ? src.slice(0, suffixIndex) : src
+  const suffix = suffixIndex >= 0 ? src.slice(suffixIndex) : ''
+  const isRoot = pathPart.startsWith('/')
+  const clean = isRoot ? pathPart : pathPart.replace(/^\.\//, '')
+  const base = !isRoot && baseDir ? baseDir.split('/').filter(Boolean) : []
   const parts = clean.split('/')
   const stack = [...base]
   for (const part of parts) {
@@ -42,7 +48,7 @@ export function toRootRelative(src: string, baseDir: string): string {
     }
     stack.push(part)
   }
-  return `/${stack.join('/')}`
+  return `/${stack.join('/')}${suffix}`
 }
 
 /**
@@ -53,12 +59,13 @@ export function toRootRelative(src: string, baseDir: string): string {
  */
 export function rewriteIframeSrc(html: string, docPath: string, assetPrefix: string): string {
   if (!assetPrefix) return html
+  const cleanPrefix = assetPrefix.replace(/\/+$/, '')
   const baseDir = docPath.includes('/') ? docPath.slice(0, docPath.lastIndexOf('/')) : ''
   return html.replace(
-    /<iframe\b([^>]*?)\bsrc\s*=\s*(["'])([^"']*)\2([^>]*)>/gi,
+    /<iframe\b([^>]*?)(?<=\s)src\s*=\s*(["'])([^"']*)\2([^>]*)>/gi,
     (whole, before: string, quote: string, src: string, after: string) => {
-      if (!isRelativeAssetPath(src)) return whole
-      const next = assetPrefix + toRootRelative(src, baseDir)
+      if (!isRewritableAssetPath(src, cleanPrefix)) return whole
+      const next = cleanPrefix + toRootRelative(src, baseDir)
       return `<iframe${before}src=${quote}${next}${quote}${after}>`
     },
   )
