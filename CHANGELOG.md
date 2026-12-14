@@ -34,6 +34,40 @@
 
 ### English
 
+## [1.0.0] - 2026-12-14
+
+### 中文
+
+- **docvi 1.0 正式版**：整合预览版的全部架构升级——专注通用 Markdown（GFM / mermaid / 表格 / 数学公式 / 原生 HTML 内嵌），常驻左栏单工作区导航与多工作区标签共存，单击预览、双击固定的标签模型，保留本地 MCP 与局域网临时分享并移除旧组件系统、容器版与内置 git
+- **mermaid 大图查看默认完整居中**：打开宽流程图或长树图时自动按视口缩放并双向居中，不再固定 100% 停在左上角（此前遇到左上角留白的图容易误以为没渲染出来）；点击「100%」也会保持水平居中，点图外空白区可直接关闭
+- **修复切换新文档串用滚动位置**：从已向下滚动的文档点击目录树里尚未打开的新文档时，不再继承上一篇的滚动高度，固定从顶部开始阅读，同时保留已有标签页的精确进度恢复
+- **修复编辑与保存的边界丢数风险**：切走或关闭编辑中的标签页不再把旧编辑器内容串写进另一篇文档；保存期间继续敲字不会被异步回写覆盖；重命名或移动已打开的文档及目录后，标签与未保存内容自动跟随新路径
+- **全链路流畅度与安全加固**：实时预览敲字不再反复重建光标下方的表格与图片，大目录扫描、MCP 检索与分享页资源加载大幅提速；分享页补齐代码语法高亮、局域网 HTTP 复制降级、静态 SVG 沙箱与敏感隐藏目录拦截
+
+#### 完整变更
+
+- **阅读与大图查看**：修复滚回文档顶部后切标签回来跳回旧位置的问题；清除正文悬停快照带入灯箱的半透明聚焦态，修复关闭灯箱时未解绑窗口监听与 `ResizeObserver` 导致的二次打开失效；分享页灯箱同步居中适配、修好重开时误关窗口的问题
+- **编辑体验**：修复带缩进行切换列表前缀时缩进翻倍、源码不折行设置串进实时预览、代码块内误弹斜杠菜单、空标题切换层级失效、图片标题含引号或路径含括号无法解析、表格尾端转义竖线被破坏、中文输入法冻结慢一帧等问题
+- **渲染与公式**：`markdown-it` 解析器复用不再逐块重建；修复术语块规则在列表后误伤引用块/提示容器并消除 $O(N^2)$ 扫描；mermaid 悬停联动去掉同节点子元素抖动重排与自环重复克隆箭头，并启用默认 `strict` 安全模式；修好行内公式遇 `\$` 或反引号误配对、4 空格缩进块误判公式及 `iframe` 的 `data-src` 误改写
+- **桌面交互与性能**：文档内查找改为单指针线性扫描并增加防抖；`v-tooltip` 改为仅在显示气泡时挂单份全局滚动监听；搜索索引更新后按脏比例自动清理回收；目录树对比去掉全树 `JSON.stringify`；修好确认框点取消仍创建分享、外部改动设置触发回写循环、主题菜单再点按钮关不掉、工作区弹窗按 `Esc` 无效、本地选图预览不刷新及 Windows 仅改大小写重命名报错
+- **主进程与本地服务**：目录树扫描与搜索语料采集改为有界并发加 `mtime` 缓存，全链路统一支持 `.markdown` 扩展名；插件目录扫描增加内存缓存；PDF 导出改用隔离会话阻断外链并设超时；分享运行时资产加内存缓存与 `ETag` / `304`，目录分享与 MCP `read_doc` 统一拒绝 `.git`、`.env`、`node_modules` 等排除路径；插件主题 `color-mix()` 校验收紧，防止闭合 `<style>` 注入
+
+### English
+
+- **docvi 1.0 stable release**: consolidates the 1.0 architecture — focused on plain Markdown (GFM, mermaid, tables, MathML formulas, and sandboxed HTML embeds), a permanent single-workspace sidebar with multi-workspace tabs, preview/pinned tab semantics, and the local MCP + LAN share server (retiring custom components, container mode, and built-in git)
+- **Mermaid lightbox now fits and centers on open**: wide flowcharts and tall trees scale to fit the viewport and center on both axes instead of locking at 100% in the top-left corner; resetting to 100% keeps diagrams horizontally centered and clicking outside the scaled diagram cleanly dismisses the overlay
+- **Fixed scroll position leaking onto newly opened documents**: clicking an unopened document in the tree no longer inherits the previous document's scroll position and always starts at the top, while existing tabs keep their saved reading position
+- **Prevented cross-file edit corruption and save races**: switching or closing tabs while editing no longer writes into another document's buffer; keystrokes typed while a save is in flight are preserved instead of overwritten; renaming or moving open files and folders updates tabs and unsaved buffers in place
+- **Performance and security hardening across the stack**: Live Preview no longer tears down and rebuilds tables and images below the cursor on every keystroke; workspace scanning, MCP search, and share asset delivery are cached and concurrent; shared pages now render Shiki syntax highlighting under CSP, support HTTP LAN copy fallback, sandbox static SVG assets, and block hidden/excluded directories
+
+#### Full changelog
+
+- **Reading and lightbox**: fixed scrolling back to the top leaving a stale line anchor; cleared hover dim state when opening diagrams in the lightbox; fixed listener/observer cleanup on lightbox close and aligned the share-page lightbox behavior
+- **Editor fixes**: fixed doubled indentation in list/quote toggling, line-wrap leaking into Live Preview, slash menu opening inside fenced code, empty heading level switching, quoted image titles and parenthesized paths, escaped trailing table pipes, and one-frame IME freeze lag
+- **Markdown and diagrams**: reused a single `markdown-it` instance across renders; fixed term-paragraph detection misclassifying blockquotes after lists in $O(N)$ time; deduplicated mermaid hover child crossings and self-loop marker clones and switched Mermaid to `securityLevel: 'strict'`; fixed escaped `\$`/backtick math edge cases and `iframe` `data-src` rewriting
+- **Desktop UI and responsiveness**: optimized in-doc find to $O(M+N)$ with debounce, collapsed per-button `v-tooltip` scroll listeners to a single active listener, vacuumed MiniSearch after index replacements, removed full-tree `JSON.stringify` diffing, and fixed share-cancel confirmation, external settings writeback loops, theme menu toggle, workspace dialog `Escape` handling, local image preview refresh, and case-only renames on Windows/macOS
+- **Main process and local service**: added bounded concurrency and mtime caching to tree scanning and search corpus collection, unified `.markdown` support, cached plugin scans, isolated PDF export sessions with timeout, added ETag/304 caching for share runtime assets, blocked `.git`/`.env`/`node_modules` in directory shares and MCP `read_doc`, and tightened plugin theme `color-mix()` sanitization
+
 ## [1.0.0-pre.2] - 2026-12-02
 
 ### 中文
